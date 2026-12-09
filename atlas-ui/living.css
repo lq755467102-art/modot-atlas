@@ -1044,7 +1044,38 @@ button[disabled] { opacity: 0.35; cursor: not-allowed; }
   border-bottom: 1px solid var(--lv-line);
 }
 .lv-sub-title { margin: 0; font-size: 14px; font-weight: 700; }
+.lv-sub-heading { display: grid; gap: 4px; min-width: 0; }
+.lv-sub-open {
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.lv-sub-open:hover { color: var(--lv-accent); text-decoration: underline; }
+.lv-sub-scope { color: var(--lv-muted); font: 12px var(--lv-mono); overflow-wrap: anywhere; }
 .lv-sub-files { display: flex; flex-direction: column; gap: 8px; }
+.lv-file-group { display: grid; gap: 8px; }
+.lv-file-group-title {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 10px;
+  color: var(--lv-ink);
+  background: var(--lv-panel);
+  border: 1px solid var(--lv-line);
+  border-radius: 8px;
+  text-align: left;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+.lv-file-group-title > :first-child::before { content: "▸"; margin-inline-end: 7px; }
+.lv-file-group-title[aria-expanded="true"] > :first-child::before { content: "▾"; }
+.lv-file-group-title > .lv-domain-count { flex: none; }
 
 .lv-file-row {
   position: relative;

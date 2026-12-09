@@ -3,6 +3,22 @@
 const SVG_NS = "http://www.w3.org/2000/svg";
 const CALL_KINDS = new Set(["call", "jsx", "route", "tool"]);
 const CHANGE_ZH = { added: "新增", modified: "改动", removed: "移除", unchanged: "未改动" };
+const FILE_BATCH_SIZE = 10;
+const FILE_GROUP_SIZE = 3 * FILE_BATCH_SIZE;
+const MODULE_TERMS = new Map([
+  ["accept", "验收"], ["agent", "智能体"], ["api", "接口"], ["application", "应用"],
+  ["auth", "身份验证"], ["bridge", "桥接"], ["catalog", "目录"], ["check", "检查"],
+  ["client", "客户端"], ["configuration", "配置"], ["context", "上下文"],
+  ["conversation", "会话"], ["conversations", "会话"], ["directory", "文件目录"], ["editor", "编辑器"],
+  ["electron", "桌面端"], ["evidence", "证据"], ["executor", "执行器"],
+  ["git", "Git 版本管理"], ["github", "GitHub"], ["grants", "授权"], ["history", "历史记录"],
+  ["integration", "集成"], ["memory", "记忆"], ["network", "网络"], ["package", "软件包"],
+  ["plugin", "插件"], ["preview", "预览"], ["previews", "预览"], ["provider", "模型接入"],
+  ["receipt", "回执"], ["review", "审查"], ["runtime", "运行时"], ["scheduled", "定时任务"],
+  ["session", "会话"], ["settings", "设置"], ["skill", "技能"], ["source", "源码"],
+  ["storage", "存储"], ["test", "测试"], ["testing", "测试"], ["tools", "工具"],
+  ["ui", "界面"], ["validate", "校验"], ["verify", "验证"], ["workbench", "工作台"], ["workroom", "工作间"],
+]);
 const PRESET_DASH = {
   drives: "",
   feeds: "",
@@ -14,6 +30,106 @@ const PRESET_DASH = {
 function shortName(path) {
   const parts = String(path || "").split("/");
   return parts[parts.length - 1] || path;
+}
+
+function sourceDirectory(path) {
+  const end = path.lastIndexOf("/");
+  return end < 0 ? "./" : path.slice(0, end + 1);
+}
+
+function moduleScope(paths) {
+  const first = sourceDirectory(paths[0] || "");
+  const parts = first === "./" ? [] : first.slice(0, -1).split("/");
+  while (parts.length && !paths.every(path => path.startsWith(parts.join("/") + "/"))) parts.pop();
+  return parts.length ? `${parts.join("/")}/` : "./";
+}
+
+function submoduleText(sub) {
+  const name = sub.name;
+  const scope = moduleScope(sub.paths);
+  if (/\p{Script=Han}/u.test(name)) {
+    const anchor = sub.paths.map(shortName).find(file => /^[A-Za-z]/.test(file));
+    return { title: name, codeName: anchor || "", scope };
+  }
+  if (name.toLowerCase() === "plugin") {
+    if (sub.paths.some(path => /(?:^|\/)desktop\/(?:renderer(?:-v\d+)?|frontend|ui)\//i.test(path))) {
+      return { title: "桌面插件管理", codeName: "Desktop Plugin Management · plugin", scope };
+    }
+    if (sub.paths.some(path => /(?:^|\/)plugin_(?:runtime|hooks|mcp|connections|stdio)\./i.test(path))) {
+      return { title: "插件运行与接入", codeName: "Plugin Runtime & Integration · plugin", scope };
+    }
+  }
+  const words = name.replace(/([a-z0-9])([A-Z])/g, "$1 $2").toLowerCase().split(/[^a-z0-9]+/);
+  const isTest = /^(?:test|tests|testing)$/.test(words[0]);
+  const translated = words.slice(isTest ? 1 : 0).map(word => MODULE_TERMS.get(word) || "").filter(Boolean);
+  if (!translated.length && !isTest) {
+    const role = (sub.role || "").split(/[（，。]/, 1)[0].trim();
+    const title = /\p{Script=Han}/u.test(role) && !/^(?:聚合|共\s*\d+)/.test(role) ? role : "协作源码";
+    return { title, codeName: name, scope };
+  }
+  const title = [...new Set(translated)].join(" · ") + (isTest ? "测试" : "");
+  return { title, codeName: name, scope };
+}
+
+function groupModuleFiles(orderedPaths, { fileInEdges, fileOutEdges }) {
+  const directories = new Map();
+  for (const path of orderedPaths) {
+    const directory = sourceDirectory(path);
+    if (!directories.has(directory)) directories.set(directory, []);
+    directories.get(directory).push(path);
+  }
+
+  const order = new Map(orderedPaths.map((path, index) => [path, index]));
+  const groups = [];
+  for (const [directory, files] of directories) {
+    if (files.length <= FILE_BATCH_SIZE) {
+      groups.push({ id: directory, title: directory, paths: files });
+      continue;
+    }
+    const remaining = new Set(files);
+    const other = [];
+    for (const path of files) {
+      if (!remaining.delete(path)) continue;
+      const connected = [path];
+      let hasCalls = false;
+      let hasImports = false;
+      for (const member of connected) {
+        if (connected.length >= FILE_GROUP_SIZE) break;
+        const nearby = [...(fileOutEdges.get(member) || []), ...(fileInEdges.get(member) || [])]
+          .filter(edge => edge.callCount || edge.importCount)
+          .sort((a, b) => b.callCount - a.callCount || b.importCount - a.importCount);
+        for (const edge of nearby) {
+          const neighbor = edge.from === member ? edge.to : edge.from;
+          if (!remaining.delete(neighbor)) continue;
+          connected.push(neighbor);
+          hasCalls ||= edge.callCount > 0;
+          hasImports ||= edge.importCount > 0;
+          if (connected.length >= FILE_GROUP_SIZE) break;
+        }
+      }
+      if (connected.length === 1) {
+        other.push(path);
+        continue;
+      }
+      const anchor = [...connected].sort()[0];
+      connected.sort((a, b) => order.get(a) - order.get(b));
+      const relation = hasImports ? (hasCalls ? "调用与依赖组" : "导入依赖组") : "调用组";
+      groups.push({ id: anchor, title: `${directory} · ${shortName(anchor)} ${relation}`, paths: connected });
+    }
+    if (other.length <= FILE_GROUP_SIZE) {
+      if (other.length) groups.push({ id: directory, title: `${directory} · 其他文件`, paths: other });
+    } else {
+      other.sort();
+      for (let offset = 0; offset < other.length; offset += FILE_GROUP_SIZE) {
+        const batch = other.slice(offset, offset + FILE_GROUP_SIZE);
+        const first = batch[0];
+        const range = batch.length > 1 ? `${shortName(first)} – ${shortName(batch.at(-1))}` : shortName(first);
+        batch.sort((a, b) => order.get(a) - order.get(b));
+        groups.push({ id: first, title: `${directory} · ${range}`, paths: batch });
+      }
+    }
+  }
+  return groups.sort((a, b) => order.get(a.paths[0]) - order.get(b.paths[0]));
 }
 
 function wireLabelWidth(text) {
@@ -168,7 +284,7 @@ function buildModel(frame) {
     let rec = seenFilePair.get(key);
     if (!rec) {
       rec = {
-        from: src.path, to: dst.path, count: 0, callCount: 0, addedCount: 0,
+        from: src.path, to: dst.path, count: 0, callCount: 0, importCount: 0, addedCount: 0,
         fromSymbols: new Set(), toSymbols: new Set(), isNew: false,
       };
       seenFilePair.set(key, rec);
@@ -178,6 +294,7 @@ function buildModel(frame) {
       fileInEdges.get(dst.path).push(rec);
     }
     rec.count += 1;
+    if (edge.kind === "import") rec.importCount += 1;
     if (CALL_KINDS.has(edge.kind)) {
       rec.callCount += 1;
       rec.fromSymbols.add(src.id);
@@ -369,6 +486,7 @@ export function mountLivingAtlasViewer({
 
   const main = el("main", "lv-main");
   const container = el("div", "lv-container");
+  container.tabIndex = -1;
   main.append(container);
 
   // In-place Dark Global Symbol Inspector Drawer (never jumps back to old white Part 1 UI!)
@@ -418,7 +536,7 @@ export function mountLivingAtlasViewer({
   let sourceAbort = null;
   const frameLoads = new Map();
   const sourceCache = new Map();
-  const expandedSubmodules = new Set();
+  const fileGroupCounts = new Map();
   const expandedPeerCols = new Set();
 
   const state = {
@@ -427,6 +545,7 @@ export function mountLivingAtlasViewer({
     layoutDir: "vertical",   // DEFAULT: "vertical" (上下分层) | optional "horizontal" (左右树流)
     level: "L1",             // "L1" | "L2" | "L3"
     domainId: null,
+    submoduleId: null,
     filePath: null,
     flowId: null,
     stepIdx: 0,
@@ -453,7 +572,7 @@ export function mountLivingAtlasViewer({
   function snapshotNav() {
     return {
       frameId: state.frameId, lens: state.lens, layoutDir: state.layoutDir,
-      level: state.level, domainId: state.domainId, filePath: state.filePath,
+      level: state.level, domainId: state.domainId, submoduleId: state.submoduleId, filePath: state.filePath,
       flowId: state.flowId, stepIdx: state.stepIdx, vibeFilter: state.vibeFilter,
       unpackedDomains: [...state.unpackedDomains],
       demotedOverrides: { ...state.demotedOverrides },
@@ -462,7 +581,7 @@ export function mountLivingAtlasViewer({
 
   function sameNav(a, b) {
     return a && b && a.frameId === b.frameId && a.lens === b.lens && a.layoutDir === b.layoutDir &&
-      a.level === b.level && a.domainId === b.domainId && a.filePath === b.filePath &&
+      a.level === b.level && a.domainId === b.domainId && a.submoduleId === b.submoduleId && a.filePath === b.filePath &&
       a.flowId === b.flowId && a.stepIdx === b.stepIdx && a.vibeFilter === b.vibeFilter &&
       JSON.stringify(a.unpackedDomains || []) === JSON.stringify(b.unpackedDomains || []) &&
       JSON.stringify(a.demotedOverrides || {}) === JSON.stringify(b.demotedOverrides || {});
@@ -475,6 +594,7 @@ export function mountLivingAtlasViewer({
   function commitNav(patch, { push = true } = {}) {
     stopAutoPlay();
     Object.assign(state, patch);
+    if (patch.level === "L1") state.submoduleId = null;
     state.hoveredL1 = null;
     state.hoveredL2File = null;
     state.hoveredFlatFile = null;
@@ -575,14 +695,16 @@ export function mountLivingAtlasViewer({
           const sub = m.subById.get(sid);
           if (!sub) continue;
           const changedCount = sub.paths.reduce((acc, p) => acc + (m.fileChange.get(p) !== "unchanged" ? 1 : 0), 0);
+          const label = submoduleText(sub);
           const item = {
             id: sub.id,
             kind: "submodule",
             layerId: dom.layerId,
             parentDomainId: dom.id,
             parentDomainName: dom.name,
-            name: sub.name,
-            codeScope: `${dom.name} / ${sub.name}`,
+            name: label.title,
+            codeName: label.codeName,
+            codeScope: label.scope,
             role: sub.role,
             fileCount: sub.fileCount,
             paths: sub.paths,
@@ -781,8 +903,9 @@ export function mountLivingAtlasViewer({
     return flows.find(f => f.id === state.flowId) || flows[0];
   }
 
-  function openDomain(domainId) {
-    commitNav({ level: "L2", domainId, filePath: null });
+  function openDomain(domainId, submoduleId = null) {
+    commitNav({ level: "L2", domainId, submoduleId, filePath: null });
+    if (submoduleId) container.focus({ preventScroll: true });
     main.scrollTop = 0;
   }
 
@@ -798,6 +921,7 @@ export function mountLivingAtlasViewer({
     commitNav({
       level: "L3",
       domainId: summary?.domainId || state.domainId,
+      submoduleId: summary?.submoduleId || null,
       filePath: path,
     });
     main.scrollTop = 0;
@@ -917,7 +1041,7 @@ export function mountLivingAtlasViewer({
     slot.append(el("span", "lv-crumb-sep", "|"));
     timeline.forEach((frame, idx) => {
       const fp = btn("lv-pill", `#${idx + 1} ${frame.label}`, () => {
-        commitNav({ frameId: frame.id, vibeFilter: "active" });
+        if (frame.id !== currentId) commitNav({ frameId: frame.id, submoduleId: null, vibeFilter: "active" });
       });
       fp.setAttribute("aria-pressed", String(frame.id === currentId));
       fp.dataset.livingFrame = frame.id;
@@ -947,18 +1071,22 @@ export function mountLivingAtlasViewer({
     if (m) {
       if (state.level === "L1") {
         breadcrumb.append(el("span", "lv-crumb-meta", `${m.arch.fileSummaries.length} 文件`));
-      } else if (state.level === "L2") {
+      } else {
         const dom = m.domainById.get(state.domainId);
-        breadcrumb.append(el("span", "lv-crumb-sep", "/"), el("span", "lv-crumb-cur", dom?.name || state.domainId || ""));
-      } else if (state.level === "L3") {
-        const dom = m.domainById.get(state.domainId);
+        const sub = m.subById.get(state.submoduleId);
+        const inFile = state.level === "L3";
         if (m.arch.mode === "layered" && dom) {
-          breadcrumb.append(
-            el("span", "lv-crumb-sep", "/"),
-            btn("lv-crumb-btn", dom.name, () => openDomain(dom.id)),
-          );
+          breadcrumb.append(el("span", "lv-crumb-sep", "/"), inFile || sub
+            ? btn("lv-crumb-btn", dom.name, () => openDomain(dom.id))
+            : el("span", "lv-crumb-cur", dom.name));
+          if (sub) {
+            const title = submoduleText(sub).title;
+            breadcrumb.append(el("span", "lv-crumb-sep", "/"), inFile
+              ? btn("lv-crumb-btn", title, () => openDomain(dom.id, sub.id))
+              : el("span", "lv-crumb-cur", title));
+          }
         }
-        breadcrumb.append(el("span", "lv-crumb-sep", "/"), el("span", "lv-crumb-cur", shortName(state.filePath)));
+        if (inFile) breadcrumb.append(el("span", "lv-crumb-sep", "/"), el("span", "lv-crumb-cur", shortName(state.filePath)));
       }
     }
 
@@ -1555,8 +1683,7 @@ export function mountLivingAtlasViewer({
 
       const onActivate = () => {
         if (node.kind === "submodule") {
-          if (node.paths.length === 1) openFile(node.paths[0]);
-          else openDomain(node.parentDomainId);
+          openDomain(node.parentDomainId, node.id);
         } else {
           openDomain(node.id);
         }
@@ -1577,10 +1704,14 @@ export function mountLivingAtlasViewer({
       for (const b of stepBadges.get(node.id) || []) {
         titleWrap.append(el("span", "lv-step-dot" + (b.active ? " is-active" : b.done ? " is-done" : ""), String(b.num)));
       }
-      titleWrap.append(el("h3", "lv-domain-name", state.showOverlay ? node.name : node.codeScope));
+      const preferTitle = state.showOverlay || node.kind === "submodule";
+      titleWrap.append(el("h3", "lv-domain-name", preferTitle ? node.name : node.codeScope));
       top.append(titleWrap, el("span", "lv-domain-count", `${node.fileCount}`));
 
-      const subline = el("p", "lv-domain-role", state.showOverlay ? node.role : node.codeScope);
+      const subline = el("p", "lv-domain-role", node.kind === "submodule"
+        ? [node.codeName, node.codeScope].filter(Boolean).join(" · ")
+        : state.showOverlay ? node.role : node.codeScope);
+      if (node.kind === "submodule") subline.title = subline.textContent;
       card.append(top, subline);
 
       // Hover-revealed zero-shift micro-actions (Split large domain / Demote noisy hub to Shared Base)
@@ -1920,11 +2051,7 @@ export function mountLivingAtlasViewer({
     });
   }
 
-  function renderL2(m) {
-    const dom = m.domainById.get(state.domainId);
-    if (!dom) { commitNav({ level: "L1", domainId: null }, { push: false }); return; }
-
-    const frag = doc.createDocumentFragment();
+  function renderDomainBanner(m, dom) {
     const banner = el("div", "lv-l2-banner");
     const top = el("div", "lv-l2-top");
     const leftHead = el("div", "lv-chip-row");
@@ -1948,81 +2075,140 @@ export function mountLivingAtlasViewer({
       }
       banner.append(links);
     }
-    frag.append(banner);
+    return banner;
+  }
+
+  function orderedModuleFiles(m, sub) {
+    return [...sub.paths].sort((a, b) => {
+      const ca = m.changedFiles.has(a) ? 1 : 0;
+      const cb = m.changedFiles.has(b) ? 1 : 0;
+      if (ca !== cb) return cb - ca;
+      const da = (m.fileInEdges.get(a)?.length || 0) + (m.fileOutEdges.get(a)?.length || 0);
+      const db = (m.fileInEdges.get(b)?.length || 0) + (m.fileOutEdges.get(b)?.length || 0);
+      return db - da || (a < b ? -1 : 1);
+    });
+  }
+
+  function renderModuleFileRow(m, path, onHover) {
+    const summary = m.fileSummaryByPath.get(path);
+    const change = m.fileChange.get(path) || "unchanged";
+    const style = change === "added" ? " is-added" : change === "modified" ? " is-changed" : "";
+    const row = btn("lv-file-row" + style, "", () => openFile(path));
+    row.dataset.l2File = path;
+    row.title = path;
+
+    const body = el("div", "lv-file-main");
+    const nameRow = el("div", "lv-chip-row");
+    nameRow.append(el("span", "lv-file-name", shortName(path)));
+    if (change === "added") nameRow.append(el("span", "lv-badge-added", "新增"));
+    else if (change === "modified") nameRow.append(el("span", "lv-badge-mod", "改"));
+    body.append(nameRow, el("span", "lv-file-role", state.showOverlay ? (summary?.role || path) : path));
+
+    const badges = el("div", "lv-file-badges");
+    const incoming = m.fileInEdges.get(path)?.length || 0;
+    const outgoing = m.fileOutEdges.get(path)?.length || 0;
+    if (incoming) badges.append(el("span", "", `←${incoming}`));
+    if (outgoing) badges.append(el("span", "", `${outgoing}→`));
+    row.append(body, badges);
+
+    const highlight = () => { state.hoveredL2File = path; onHover(); };
+    const clearHighlight = () => {
+      if (state.hoveredL2File === path) { state.hoveredL2File = null; onHover(); }
+    };
+    row.addEventListener("mouseenter", highlight);
+    row.addEventListener("focus", highlight);
+    row.addEventListener("mouseleave", () => { if (!row.matches(":focus")) clearHighlight(); });
+    row.addEventListener("blur", clearHighlight);
+    return row;
+  }
+
+  function renderModuleGroups(m, sub, paths, onHover) {
+    const list = el("div", "lv-sub-files");
+    if (paths.length <= FILE_BATCH_SIZE) {
+      for (const path of paths) list.append(renderModuleFileRow(m, path, onHover));
+      return list;
+    }
+
+    for (const [index, group] of groupModuleFiles(paths, m).entries()) {
+      const section = el("section", "lv-file-group");
+      section.dataset.livingFileGroup = group.id;
+      const key = `${sub.id}\0${group.id}`;
+      const count = fileGroupCounts.get(key) ?? (index === 0 ? FILE_BATCH_SIZE : 0);
+      const { paths: members } = group;
+      const setCount = (nextCount, selector) => {
+        fileGroupCounts.set(key, nextCount);
+        render();
+        const current = container.querySelector(`[data-living-file-group="${CSS.escape(group.id)}"]`);
+        (current?.querySelector(selector) ?? current?.querySelector("button"))?.focus({ preventScroll: true });
+      };
+      const toggle = btn("lv-file-group-title", "", () => setCount(count ? 0 : FILE_BATCH_SIZE, ".lv-file-group-title"));
+      toggle.setAttribute("aria-expanded", String(count > 0));
+      toggle.append(el("span", "", group.title), el("span", "lv-domain-count", `${members.length} 文件`));
+      section.append(toggle);
+      if (count) {
+        const rows = el("div", "lv-sub-files");
+        for (const path of members.slice(0, count)) rows.append(renderModuleFileRow(m, path, onHover));
+        if (members.length > count) {
+          const next = btn("lv-ghost-btn", `显示下一批 ${Math.min(FILE_BATCH_SIZE, members.length - count)} 个文件`,
+            () => setCount(count + FILE_BATCH_SIZE, `[data-l2-file="${CSS.escape(members[count])}"]`));
+          next.dataset.livingMoreFiles = group.id;
+          rows.append(next);
+        }
+        section.append(rows);
+      }
+      list.append(section);
+    }
+    return list;
+  }
+
+  function renderL2(m) {
+    const dom = m.domainById.get(state.domainId);
+    if (!dom) { commitNav({ level: "L1", domainId: null }, { push: false }); return; }
+
+    const submodules = dom.submodules.map(id => m.subById.get(id)).filter(Boolean);
+    const selected = submodules.find(sub => sub.id === state.submoduleId);
+    const frag = doc.createDocumentFragment();
+    if (!selected) frag.append(renderDomainBanner(m, dom));
 
     const wrap = el("div", "lv-canvas-wrap");
     const svg = svgEl("svg", { class: "lv-wire-svg", "aria-hidden": "true" });
     wrap.append(svg);
 
     const grid = el("div", "lv-sub-grid");
-    for (const sid of dom.submodules) {
-      const sub = m.subById.get(sid);
-      if (!sub) continue;
+    const redraw = () => drawL2Wires(m, dom, wrap, svg);
+    for (const sub of selected ? [selected] : submodules) {
       const card = el("section", "lv-sub-card");
       card.dataset.subCard = sub.id;
 
       const sh = el("div", "lv-sub-head");
-      sh.append(el("h3", "lv-sub-title", sub.name), el("span", "lv-domain-count", `${sub.fileCount} 文件`));
+      const label = submoduleText(sub);
+      const heading = el("div", "lv-sub-heading");
+      const title = el("h3", "lv-sub-title");
+      if (selected) title.textContent = label.title;
+      else {
+        const open = btn("lv-sub-open", label.title, () => openDomain(dom.id, sub.id));
+        open.dataset.livingOpenSubmodule = sub.id;
+        title.append(open);
+      }
+      const scope = [label.codeName, label.scope].filter(Boolean).join(" · ");
+      heading.append(title, el("span", "lv-sub-scope", scope));
+      if (selected && state.showOverlay && sub.role) heading.append(el("span", "lv-label-muted", sub.role));
+      sh.append(heading, el("span", "lv-domain-count", `${sub.fileCount} 文件`));
       card.append(sh);
 
-      const list = el("div", "lv-sub-files");
-      // Prioritize changed & highest-degree files when folding large submodules
-      const orderedPaths = [...sub.paths].sort((a, b) => {
-        const ca = m.fileChange.get(a) !== "unchanged" ? 1 : 0;
-        const cb = m.fileChange.get(b) !== "unchanged" ? 1 : 0;
-        if (ca !== cb) return cb - ca;
-        const da = (m.fileInEdges.get(a)?.length || 0) + (m.fileOutEdges.get(a)?.length || 0);
-        const db = (m.fileInEdges.get(b)?.length || 0) + (m.fileOutEdges.get(b)?.length || 0);
-        return db - da || (a < b ? -1 : 1);
-      });
-      const expanded = expandedSubmodules.has(sub.id);
-      const visiblePaths = expanded ? orderedPaths : orderedPaths.slice(0, 10);
-
-      for (const p of visiblePaths) {
-        const fs = m.fileSummaryByPath.get(p);
-        const ch = m.fileChange.get(p) || "unchanged";
-        const row = btn("lv-file-row" + (ch === "added" ? " is-added" : ch === "modified" ? " is-changed" : ""), "", () => openFile(p));
-        row.dataset.l2File = p;
-
-        const fMain = el("div", "lv-file-main");
-        const nameRow = el("div", "lv-chip-row");
-        nameRow.append(el("span", "lv-file-name", shortName(p)));
-        if (ch === "added") nameRow.append(el("span", "lv-badge-added", "新增"));
-        else if (ch === "modified") nameRow.append(el("span", "lv-badge-mod", "改"));
-        fMain.append(nameRow, el("span", "lv-file-role", state.showOverlay ? (fs?.role || p) : p));
-
-        const fBadges = el("div", "lv-file-badges");
-        const incN = (m.fileInEdges.get(p) || []).length;
-        const outN = (m.fileOutEdges.get(p) || []).length;
-        if (incN) fBadges.append(el("span", "", `←${incN}`));
-        if (outN) fBadges.append(el("span", "", `${outN}→`));
-        row.append(fMain, fBadges);
-
-        row.addEventListener("mouseenter", () => { state.hoveredL2File = p; drawL2Wires(m, dom, wrap, svg); });
-        row.addEventListener("mouseleave", () => { if (state.hoveredL2File === p) { state.hoveredL2File = null; drawL2Wires(m, dom, wrap, svg); } });
-        list.append(row);
+      const paths = orderedModuleFiles(m, sub);
+      if (selected) card.append(renderModuleGroups(m, sub, paths, redraw));
+      else {
+        const preview = el("div", "lv-sub-files");
+        for (const path of paths.slice(0, FILE_BATCH_SIZE)) preview.append(renderModuleFileRow(m, path, redraw));
+        card.append(preview);
       }
-
-      if (orderedPaths.length > 10) {
-        const toggleMore = btn(
-          "lv-ghost-btn",
-          expanded ? "收起次要文件" : `展开其余 ${orderedPaths.length - 10} 个文件`,
-          () => {
-            if (expanded) expandedSubmodules.delete(sub.id); else expandedSubmodules.add(sub.id);
-            render();
-          },
-        );
-        list.append(toggleMore);
-      }
-
-      card.append(list);
       grid.append(card);
     }
     wrap.append(grid);
     frag.append(wrap);
     container.replaceChildren(frag);
 
-    const redraw = () => drawL2Wires(m, dom, wrap, svg);
     requestAnimationFrame(redraw);
     observeResize(wrap, redraw);
   }
@@ -2410,11 +2596,11 @@ export function mountLivingAtlasViewer({
     navStack.length = 0;
     navIndex = -1;
     Object.assign(state, {
-      lens: "structure", level: "L1", domainId: null, filePath: null,
+      lens: "structure", level: "L1", domainId: null, submoduleId: null, filePath: null,
       flowId: null, stepIdx: 0, vibeFilter: "active", activeFuncId: null, expandedFuncId: null,
       unpackedDomains: [], demotedOverrides: {}, symbolFilter: "all", symbolQuery: "",
     });
-    expandedSubmodules.clear();
+    fileGroupCounts.clear();
     expandedPeerCols.clear();
     main.scrollTop = 0;
     searchInput.value = "";
@@ -2447,6 +2633,8 @@ export function mountLivingAtlasViewer({
         patch.level = "L1"; patch.filePath = null; patch.domainId = null;
       } else if (state.domainId && !m.domainById.has(state.domainId)) {
         patch.level = "L1"; patch.domainId = null;
+      } else if (state.submoduleId && !m.subById.has(state.submoduleId)) {
+        patch.submoduleId = null;
       }
       if (!state.flowId && m.arch.flows?.length) patch.flowId = m.arch.flows[0].id;
     }
