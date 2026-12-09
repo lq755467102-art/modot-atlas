@@ -9,7 +9,7 @@ import shutil
 
 
 SERVER_KEY = "atlas"
-PLUGIN_VERSION = "0.1.5"
+PLUGIN_VERSION = "0.1.6"
 RUNNER = "atlas-mcp/run_atlas.py"
 HOOK = "atlas-mcp/atlas_mcp/antigravity_hook.py"
 TOOLS = (

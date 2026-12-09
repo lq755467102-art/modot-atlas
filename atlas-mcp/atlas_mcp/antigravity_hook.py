@@ -32,10 +32,14 @@ def bind(event, server, cache):
     return {"decision": "allow", "overwrite": {"Arguments": bound} if lazy else bound}
 
 
+def worktree_ticket(conversation, directory):
+    return "atlas-worktree-" + sha256(f"{conversation}\0{directory}".encode("utf-8")).hexdigest()
+
+
 def persist_worktree_binding(conversation, directory, bindings):
-    """Save a host-resolved checkout for a chat; never use model-supplied paths."""
+    """Save a resolved checkout for a chat; never use model-supplied paths."""
     directory = directory.resolve()
-    ticket = "atlas-worktree-" + sha256(f"{conversation}\0{directory}".encode("utf-8")).hexdigest()
+    ticket = worktree_ticket(conversation, directory)
     bindings.mkdir(parents=True, exist_ok=True)
     with NamedTemporaryFile(mode="w", encoding="utf-8", dir=bindings, delete=False) as handle:
         temp = Path(handle.name)

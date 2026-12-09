@@ -8,7 +8,7 @@ URI = "ui://modot-atlas/living.html"
 WORKTREE_URI = "ui://modot-atlas/living-worktree-v3.html"
 WORKSPACES_URI = "ui://modot-atlas/workspaces-v4.html"
 OPENED_WORKTREES_URI = "ui://modot-atlas/antigravity-worktrees-v1.html"
-ANTIGRAVITY_SESSIONS_URI = "ui://modot-atlas/antigravity-sessions-v1.html"
+ANTIGRAVITY_SESSIONS_URI = "ui://modot-atlas/antigravity-sessions-v2.html"
 HTML_MIME = "text/html;profile=mcp-app"
 DEFAULT_RUN = "atlas-app"
 RESOURCE = {"uri": URI, "name": "Atlas 图谱", "mimeType": HTML_MIME}

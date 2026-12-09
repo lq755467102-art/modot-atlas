@@ -100,7 +100,10 @@ def main(argv=None):
                 workspace_repositories = {}
                 for workspace, checkout in args.workspace_repository:
                     workspace_repositories.setdefault(workspace, []).append(checkout)
-                catalog = AntigravityCatalog(args.agy, args.git, workspace_repositories=workspace_repositories)
+                catalog = AntigravityCatalog(
+                    args.agy, args.git, workspace_repositories=workspace_repositories,
+                    annotations=Path.home() / ".gemini" / "antigravity" / "annotations", bindings=bindings,
+                )
                 catalog_options["antigravity_catalog"] = catalog
             app = AtlasApp(None, ui_root, args.mcp_app, worktrees=worktrees, **catalog_options)
             serve_stdio(Protocol(None, app))

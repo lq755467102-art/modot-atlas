@@ -426,12 +426,14 @@ function mountAtlasMcpApp(root) {
     const worktrees = new Map();
     let choosingWorktree = false;
 
+    const worktreeStatus = tree => tree.current ? "会话正在用" : tree.remembered ? "上次打开" : "";
+
     function renderWorktreeChoice() {
       if (!paged) return;
       const selected = worktrees.get(worktree.value);
       selectedWorktree.hidden = !selected;
       selectedWorktree.textContent = selected
-        ? `${selected.current ? "会话正在用" : "正在查看"} · ${selected.branch || selected.path}` : "";
+        ? `${worktreeStatus(selected) || "正在查看"} · ${selected.branch || selected.path}` : "";
       selectedWorktree.title = selected?.path || "";
       chooseWorktree.hidden = !selected || worktrees.size < 2;
       chooseWorktree.setAttribute("aria-expanded", String(choosingWorktree));
@@ -505,13 +507,15 @@ function mountAtlasMcpApp(root) {
           const committed = Number.isFinite(tree.committedAt)
             ? `提交 ${new Date(tree.committedAt * 1000).toLocaleString(undefined, { dateStyle: "short", timeStyle: "short" })}`
             : null;
-          const label = [tree.current === true ? "会话正在用" : null, tree.branch, committed, tree.path].filter(Boolean).join(" · ");
+          const label = [worktreeStatus(tree), tree.branch, committed, tree.path].filter(Boolean).join(" · ");
           worktree.add(new Option(label || tree.id, tree.id));
           worktrees.set(tree.id, tree);
         }
         worktree.disabled = worktree.options.length === 1;
-        if (inUse.length === 1) {
-          worktree.value = inUse[0].id;
+        const remembered = alternatives.find(tree => tree.remembered === true);
+        const automatic = inUse.length === 1 ? inUse[0] : remembered;
+        if (automatic) {
+          worktree.value = automatic.id;
           void openSelectedWorktree();
         } else {
           viewer.setNotice(result.notice || (worktree.disabled

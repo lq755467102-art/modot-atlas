@@ -4,7 +4,9 @@ import os
 from pathlib import Path
 import re
 from urllib.parse import unquote
+from uuid import UUID
 
+from .antigravity_hook import worktree_ticket
 from .catalog import CatalogProcess, GitWorktrees, selected_worktree, sort_worktrees
 from .service import ServiceError
 
@@ -12,6 +14,7 @@ from .service import ServiceError
 _UNAVAILABLE = "无法读取 Antigravity 聊天，请稍后重试。"
 _CHAT_UNAVAILABLE = "所选 Antigravity 聊天已不可用，请重新选择。"
 _NO_CHECKOUT = "这条聊天没有提供 Git 检出，且没有可选的已配置仓库。"
+_ANNOTATION_FIELDS = re.compile(r'"(?:[^"\\]|\\.)*"|(?P<archived>\barchived\s*:\s*true\b)', re.DOTALL)
 
 
 def _local_path(cwd):
@@ -31,13 +34,15 @@ def _workspace_key(directory):
 
 
 class AntigravityCatalog:
-    def __init__(self, executable, git, workspace_repositories=None):
+    def __init__(self, executable, git, workspace_repositories=None, *, annotations=None, bindings=None):
         self._process = CatalogProcess(
             [str(executable), "acp", "--app-data-dir", "antigravity", "--disable-telemetry",
              "--include-default-customizations=false", "--log-file", os.devnull],
             self._initialize, _UNAVAILABLE, envelope={"jsonrpc": "2.0"},
         )
         self._git = GitWorktrees(git)
+        self._annotations = annotations
+        self._bindings = bindings
         self._workspace_repositories = {}
         for workspace, directories in (workspace_repositories or {}).items():
             workspace = Path(workspace)
@@ -59,11 +64,23 @@ class AntigravityCatalog:
     def close(self):
         self._process.close()
 
+    def _archived(self, session_id):
+        if self._annotations is None:
+            return False
+        try:
+            key = str(UUID(session_id))
+            annotation = (self._annotations / (key + ".pbtxt")).read_text(encoding="utf-8")
+        except (OSError, ValueError):
+            return False
+        return any(field.lastgroup == "archived" for field in _ANNOTATION_FIELDS.finditer(annotation))
+
     def list_threads(self, cursor=None):
         page = self._process.request("session/list", {"cursor": cursor} if cursor is not None else {})
         rows = []
         for session in page.get("sessions", []):
             if not isinstance(session, dict) or not isinstance(session.get("sessionId"), str):
+                continue
+            if self._archived(session["sessionId"]):
                 continue
             directory = _local_path(session.get("cwd"))
             rows.append({
@@ -108,9 +125,29 @@ class AntigravityCatalog:
                 listed[choice["id"]] = choice
         return sort_worktrees(listed.values())
 
+    def _remembered(self, thread_id, worktrees):
+        if self._bindings is None:
+            return None
+        opened = []
+        for tree in worktrees:
+            binding = self._bindings / (worktree_ticket(thread_id, tree["path"]) + ".json")
+            try:
+                opened.append((binding.stat().st_mtime_ns, tree["id"]))
+            except OSError:
+                continue
+        return max(opened)[1] if opened else None
+
     def list_worktrees(self, thread_id):
         worktrees = self._worktrees(thread_id, include_dates=True)
-        return {"worktrees": worktrees} if worktrees else {"worktrees": [], "notice": _NO_CHECKOUT}
+        if not worktrees:
+            return {"worktrees": [], "notice": _NO_CHECKOUT}
+        if not any(tree["current"] for tree in worktrees):
+            remembered = self._remembered(thread_id, worktrees)
+            for tree in worktrees:
+                if tree["id"] == remembered:
+                    tree["remembered"] = True
+                    break
+        return {"worktrees": worktrees}
 
     def resolve_worktree(self, thread_id, worktree_id):
         return selected_worktree(self._worktrees(thread_id, include_dates=False), worktree_id)
