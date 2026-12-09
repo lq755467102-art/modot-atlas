@@ -1,0 +1,24 @@
+{
+  "mcpServers": {
+    "atlas": {
+      "command": "python3",
+      "args": [
+        "-E",
+        "-B",
+        "-s",
+        "${PLUGIN_ROOT}/source/atlas-mcp/run_atlas.py",
+        "--project",
+        "${PLUGIN_ROOT}/source/atlas-mcp/example",
+        "--cache",
+        "${PLUGIN_DATA}/atlas-cache",
+        "--max-files",
+        "100",
+        "--max-file-bytes",
+        "1048576",
+        "--mcp-app",
+        "antigravity"
+      ],
+      "enabledTools": ["atlas_show_graph", "atlas_read_graph", "atlas_read_source"]
+    }
+  }
+}

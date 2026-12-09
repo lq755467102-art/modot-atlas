@@ -1,0 +1,12 @@
+{
+  "name": "modot-atlas",
+  "version": "0.1.0",
+  "description": "Explore the measured code graph of a selected local project.",
+  "requires_local_executor": true,
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "Modot Atlas",
+    "shortDescription": "Explore a local project graph",
+    "longDescription": "Read the selected project's code structure and open its interactive graph."
+  }
+}
