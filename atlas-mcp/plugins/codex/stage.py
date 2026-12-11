@@ -5,6 +5,10 @@ import json
 import os
 from pathlib import Path
 import shutil
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "atlas-core"))
+from atlas_core.shared_projects import shared_cache_root
 
 
 PLUGIN_NAME = "modot-atlas"
@@ -14,7 +18,7 @@ MARKETPLACE_NAME = "modot-atlas-local"
 
 def existing(path, *, directory=False):
     resolved = path.resolve(strict=True)
-    if (resolved.is_dir() if directory else resolved.is_file()):
+    if resolved.is_dir() if directory else resolved.is_file():
         return resolved
     raise ValueError(f"Expected a {'directory' if directory else 'file'}: {path}")
 
@@ -30,25 +34,32 @@ def main():
     scope = parser.add_mutually_exclusive_group(required=True)
     scope.add_argument("--project", type=Path, help="Only project Atlas may read")
     scope.add_argument("--session-project", action="store_true", help="Use the worktree of each Codex chat")
-    parser.add_argument("--cache", type=Path, required=True, help="Atlas cache outside the project")
+    parser.add_argument("--cache", type=Path, help="Override the shared Atlas cache directory")
     parser.add_argument("--out", type=Path, required=True, help="New directory for the local marketplace")
     parser.add_argument("--max-files", type=int, required=True)
     parser.add_argument("--max-file-bytes", type=int, required=True)
     parser.add_argument("--node", type=Path)
     parser.add_argument("--typescript", type=Path, help="TypeScript's typescript.js with its installed dependencies")
-    parser.add_argument("--git", type=Path, help="Git executable for reference comparisons")
+    parser.add_argument("--git", type=Path, help="Git executable for worktrees and master comparisons")
     parser.add_argument("--codex", type=Path, help="Codex executable for the sidebar's local chat picker")
     parser.add_argument("--codex-home", type=Path, help="Codex profile used by the sidebar's local chat picker")
-    parser.add_argument("--skip-untracked-under", type=Path,
-                        help="Absolute top-level directory to scan only when tracked in its own checkout")
-    parser.add_argument("--respect-git-ignore-for", type=Path,
-                        help="Apply Git ignore rules to untracked graph inputs for this absolute checkout")
+    parser.add_argument(
+        "--skip-untracked-under", type=Path,
+        help="Absolute top-level directory to scan only when tracked in its own checkout",
+    )
+    parser.add_argument(
+        "--respect-git-ignore-for", type=Path,
+        help="Apply Git ignore rules to untracked graph inputs for this absolute checkout",
+    )
     args = parser.parse_args()
+
     try:
         runtime = existing(args.python)
         runner = existing(args.source / "atlas-mcp" / "run_atlas.py")
+        for asset in ("atlas-ui/viewer.js", "atlas-ui/viewer.css", "atlas-ui/mcp-app.js"):
+            existing(args.source / asset)
         project = existing(args.project, directory=True) if args.project else None
-        cache = args.cache.resolve()
+        cache = shared_cache_root(args.cache)
         output = args.out.resolve()
         if project and cache.is_relative_to(project):
             raise ValueError("Choose an Atlas cache outside the selected project.")
@@ -71,8 +82,10 @@ def main():
             launch.extend(["--git", str(existing(args.git))])
         if (args.codex or args.codex_home) and project:
             raise ValueError("--codex and --codex-home require --session-project.")
-        for flag, directory in (("--skip-untracked-under", args.skip_untracked_under),
-                                ("--respect-git-ignore-for", args.respect_git_ignore_for)):
+        for flag, directory in (
+            ("--skip-untracked-under", args.skip_untracked_under),
+            ("--respect-git-ignore-for", args.respect_git_ignore_for),
+        ):
             if directory:
                 if project or not directory.is_absolute():
                     raise ValueError(f"{flag} requires --session-project and an absolute directory.")
@@ -92,14 +105,19 @@ def main():
     package = output / "plugins" / PLUGIN_NAME
     overlay = package / ".codex-plugin"
     overlay.mkdir(parents=True)
-    manifest = Path(__file__).with_name(".codex-plugin") / "plugin.json"
+    shared_skills_root = Path(__file__).resolve().parent.parent / "shared" / "skills"
+    for skill_name in ("atlas-annotate", "atlas-annotate-all"):
+        shared_skill = existing(shared_skills_root / skill_name / "SKILL.md")
+        skill_dest = package / "skills" / skill_name
+        skill_dest.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(shared_skill, skill_dest / "SKILL.md")
+
+    manifest = json.loads((Path(__file__).with_name(".codex-plugin") / "plugin.json").read_text(encoding="utf-8"))
+    manifest["skills"] = "./skills/"
     if args.session_project:
-        metadata = json.loads(manifest.read_text(encoding="utf-8"))
-        metadata["version"] = "0.1.7"
-        metadata["description"] = "Open Git worktree graphs from the Codex sidebar or a chat content tab."
-        save_json(overlay / "plugin.json", metadata)
-    else:
-        shutil.copyfile(manifest, overlay / "plugin.json")
+        manifest["description"] = "Open Git worktree graphs from the Codex sidebar or a chat content tab."
+    save_json(overlay / "plugin.json", manifest)
+
     server = {"type": "stdio", "command": str(runtime), "args": launch}
     if environment:
         server["env"] = environment

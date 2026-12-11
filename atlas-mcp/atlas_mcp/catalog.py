@@ -9,15 +9,12 @@ import subprocess
 from threading import Lock, Thread
 from time import monotonic
 
-from .service import ServiceError
+from . import ServiceError
+from .git_cli import run_git
 
 
 _REQUEST_TIMEOUT = 20
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-_GIT_ROUTE = {
-    "GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_PREFIX", "GIT_NAMESPACE",
-}
 
 
 def _read_responses(stream, responses):
@@ -129,16 +126,11 @@ class GitWorktrees:
 
     def _output(self, directory, *args):
         # The chat or explicit repository mapping determines the checkout, even inside a Git shell.
-        env = {key: value for key, value in os.environ.items() if key.upper() not in _GIT_ROUTE}
         try:
-            result = subprocess.run(
-                [self.git, "--no-optional-locks", "-C", str(directory), *args],
-                env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False,
-                timeout=_REQUEST_TIMEOUT, creationflags=_NO_WINDOW,
-            )
+            result = run_git(self.git, directory, *args, timeout=_REQUEST_TIMEOUT)
             if result.returncode == 0:
                 return result.stdout.decode("utf-8")
-        except (OSError, UnicodeError, ValueError, subprocess.TimeoutExpired):
+        except (ServiceError, UnicodeError, ValueError):
             pass
         raise ServiceError("无法读取所选检出目录的 Git 工作树。")
 

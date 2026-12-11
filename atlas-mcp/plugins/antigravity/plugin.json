@@ -1,9 +1,9 @@
 {
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "modot-atlas-graph",
-  "displayName": "Atlas 图谱",
-  "version": "0.1.0",
-  "description": "在 Antigravity 中查看项目结构、调用关系和节点对应的源码。",
+  "displayName": "Modot Atlas",
+  "version": "0.3.0",
+  "description": "Local-first interactive 4D->1D code architecture graph and Vibe Coding change-flow reviewer (ZH/EN).",
   "author": { "name": "Modot contributors" },
   "license": "MIT"
 }

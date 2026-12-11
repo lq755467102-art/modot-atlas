@@ -11,7 +11,7 @@ from zipfile import ZipFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "atlas-core"))
 
-from atlas_core import behavior, engine
+from atlas_core import engine
 from atlas_core.boundaries import BoundaryError
 from atlas_core.engine import AtlasEngine, ScanLimits, graph_delta
 
@@ -401,19 +401,6 @@ class EngineTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Python fixture failure"):
                 atlas.snapshot_sources({"first.py": b"pass\n", "second.ts": b"export {};\n"})
         compiler.close.assert_called_once_with()
-
-    def test_combined_projection_validates_once_and_standalone_delta_still_validates(self):
-        first = self.engine.snapshot_sources({"main.py": b"def run(): return 1\n"})
-        last = self.engine.snapshot_sources({"main.py": b"def run(): return 2\n"})
-        plane = {"bindings": [], "steps": [], "deliverables": []}
-
-        with patch.object(engine, "validate_atlas", wraps=engine.validate_atlas) as structure_validator, \
-             patch.object(behavior, "validate_atlas", wraps=behavior.validate_atlas) as report_validator:
-            report = behavior.project_behavior(first, last, "run", plane)
-            structure_validator.assert_not_called()
-            report_validator.assert_called_once_with(report)
-            delta = graph_delta(first, last, run_id="run")
-            structure_validator.assert_called_once_with(delta)
 
     def test_mixed_python_and_typescript_snapshot(self):
         node = os.environ.get("MODOT_ATLAS_NODE")

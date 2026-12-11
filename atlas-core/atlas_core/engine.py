@@ -21,15 +21,15 @@ from .boundaries import (
     BoundaryError, CONFIG_NAME, _stamp, checked_path, is_excluded, is_link, load_boundaries,
     module_for, open_source, parse_boundaries, project_path_parts, project_root,
 )
-from .contracts import ATLAS_SCHEMA_VERSION, validate_atlas
 from .python_extractor import PythonExtractor
 from .ts_extractor import TypeScriptExtractor, accepts_source
 
 
+ATLAS_GRAPH_VERSION = "modot.atlas/2"
 _TS = frozenset({".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs"})
 _CALL_EDGES = frozenset({"call", "jsx", "route", "tool"})
-_WORKTREE_CACHE_VERSION = 1
-_SNAPSHOT_CACHE_VERSION = 1
+_WORKTREE_CACHE_VERSION = 3
+_SNAPSHOT_CACHE_VERSION = 3
 _KNOWN_BINARY_SUFFIXES = frozenset({
     # Images and audio/video containers. The textual .svg and code .ts/.mts stay in scope.
     ".avif", ".bmp", ".gif", ".heic", ".heif", ".ico", ".jpeg", ".jpg", ".png", ".psd",
@@ -293,7 +293,7 @@ class AtlasEngine:
             if not isinstance(row, dict):
                 return None
             digest = row.pop("cacheDigest", None)
-            if (row.get("cacheVersion") != _SNAPSHOT_CACHE_VERSION or row.get("schema") != ATLAS_SCHEMA_VERSION
+            if (row.get("cacheVersion") != _SNAPSHOT_CACHE_VERSION or row.get("version") != ATLAS_GRAPH_VERSION
                     or row.get("cacheContext") != self._snapshot_context
                     or row.get("revision") != revision or not isinstance(row.get("files"), dict)
                     or not isinstance(row.get("rules"), dict) or any(not isinstance(row.get(key), list)
@@ -306,33 +306,46 @@ class AtlasEngine:
         except (OSError, ValueError, RecursionError):
             return None
 
-    def _worktree_stamp(self, path, info):
+    def _worktree_stamp_and_read(self, path, info, *, read_bytes=False):
         identity = _stamp(info)
         if os.name != "nt":
-            return list(identity)
+            if not read_bytes:
+                return list(identity), None
+            return list(identity), self._read_source(path)
         change_time = _windows_file_change_reader()
         if change_time is None:
-            return None
+            return None, (self._read_source(path) if read_bytes else None)
         with open_source(self.root, path) as handle:
             # Windows lstat's ctime is a creation time on some runtimes. The
             # native ChangeTime also detects edits that restore the old mtime.
             if _stamp(os.fstat(handle.fileno())) != identity:
-                return None
+                return None, None
             changed = change_time(handle)
-        return [*identity, changed] if changed is not None else None
+            stamp = [*identity, changed] if changed is not None else None
+            if not read_bytes:
+                return stamp, None
+            raw = handle.read(self.limits.max_file_bytes + 1)
+            if len(raw) > self.limits.max_file_bytes:
+                raise BoundaryError(f"Source exceeds max_file_bytes: {path}")
+            return stamp, raw
 
-    def scan_worktree(self, previous=None, *, walk_filter=None, source_scope="default"):
+    def scan_worktree(self, previous=None, *, walk_filter=None, source_scope="default", on_progress=None):
         """Reconcile current files with the last verified worktree source snapshot."""
         target = self._worktree_target(source_scope)
-        stamps = {}
+        if on_progress:
+            on_progress("scan", 22, "正在枚举工作区源码文件…")
+        walked = []
         for path, info in self._walk(self.root, walk_filter, with_stats=True):
             if not self._code_only or _code_graph_input(path):
-                self._check_count(len(stamps) + 1)
+                self._check_count(len(walked) + 1)
                 if info.st_size > self.limits.max_file_bytes:
                     raise BoundaryError(f"Source exceeds max_file_bytes: {path}")
-                stamps[path] = self._worktree_stamp(path, info)
+                walked.append((path, info))
 
-        reads, sources = [], {}
+        if on_progress:
+            on_progress("scan", 30, f"共发现 {len(walked)} 个源码文件，正在校验文件变更…")
+
+        reads, sources, stamps = [], {}, {}
         with _worktree_archive(target) as (archive, index):
             saved = index.get("stamps", {})
             revision = index.get("revision")
@@ -340,14 +353,27 @@ class AtlasEngine:
             if prior is None or prior.revision != revision or prior.project_root != str(self.root):
                 prior = self.load_snapshot(revision)
 
+            cold_archive = archive is None or prior is None
+            prefetched = {}
+            for path, info in walked:
+                # On cold cache (or new file), read NTFS ChangeTime + file bytes in ONE handle open!
+                need_read = cold_archive or (path not in saved)
+                stamp, raw = self._worktree_stamp_and_read(path, info, read_bytes=need_read)
+                stamps[path] = stamp
+                if raw is not None:
+                    prefetched[path] = raw
+
             def read(path):
+                if path in prefetched:
+                    reads.append(path)
+                    return prefetched[path]
                 stamp = stamps[path]
                 if archive is not None and prior is not None and stamp is not None and saved.get(path) == stamp:
                     try:
                         entry = archive.getinfo("sources/" + path)
                         if entry.file_size == stamp[2]:
                             raw = archive.read(entry)
-                            if sha256(raw).hexdigest() == prior.files.get(path):
+                            if source_digest(raw) == prior.files.get(path):
                                 return raw
                     except (BadZipFile, KeyError, OSError, RuntimeError):
                         pass
@@ -363,12 +389,14 @@ class AtlasEngine:
             if (prior is not None and stamps == saved and all(stamp is not None for stamp in stamps.values())
                     and rules == prior.rules):
                 self.files_read = tuple(reads)
+                if on_progress:
+                    on_progress("scan", 68, f"命中工作树缓存（{len(stamps)} 文件无变动）")
                 return prior
             for path in stamps:
                 if path != CONFIG_NAME:
                     sources[path] = read(path)
 
-        snapshot = self._build(sources, rules)
+        snapshot = self._build(sources, rules, on_progress=on_progress, allow_disk_cache=True)
         with suppress(OSError):
             self._write_worktree_cache(target, snapshot.revision, stamps, sources)
         self.files_read = tuple(sorted(reads))
@@ -394,7 +422,7 @@ class AtlasEngine:
         rules = self._rules_for_sources(sources)
         return self._build(sources, rules)
 
-    def git_snapshot(self, revision, git_executable, *, local_only=False):
+    def git_snapshot(self, revision, git_executable, *, local_only=False, on_progress=None):
         """Read a Git tree without a checkout, subprocess execution of project code, or symlink reads."""
         if not isinstance(revision, str) or not revision or revision.startswith("-"):
             raise ValueError("Specify a Git commit, branch, or tree.")
@@ -441,7 +469,7 @@ class AtlasEngine:
             if len(data) != size or blobs.read(1) != b"\n":
                 raise BoundaryError(f"Git object was incomplete: {path}")
             sources[path] = data
-        return self._build(sources, self._rules_for_sources(sources, links=links))
+        return self._build(sources, self._rules_for_sources(sources, links=links), on_progress=on_progress, allow_disk_cache=True)
 
     def _rules_for_sources(self, sources, *, links=()):
         if CONFIG_NAME not in sources:
@@ -450,7 +478,7 @@ class AtlasEngine:
         _check_bytes(raw, CONFIG_NAME, self.limits)
         return parse_boundaries(raw, links=links)
 
-    def _build(self, sources, rules):
+    def _build(self, sources, rules, *, on_progress=None, allow_disk_cache=False):
         files, py_sources, ts_sources = {}, {}, {}
         count = 0
         for path, raw in sorted(sources.items()):
@@ -463,11 +491,32 @@ class AtlasEngine:
             text = _source_text(raw, suffix)
             if text is None:
                 continue
-            files[path] = sha256(raw).hexdigest()
+            files[path] = source_digest(raw)
             if suffix == ".py":
                 py_sources[path] = text
             elif accepts_source(path):
                 ts_sources[path] = text
+        revision = sha256(_json(files).encode("utf-8")).hexdigest()
+        # Pre-extraction snapshot cache hit: avoids full Python/TS reparse when reopening unchanged HEAD/worktree!
+        if allow_disk_cache:
+            cached = self.load_snapshot(revision)
+            if cached is not None and cached.rules == rules:
+                self.python.parsed_paths = ()
+                self.python.resolved_paths = ()
+                if self.typescript is not None:
+                    self.typescript.parsed_paths = ()
+                    self.typescript.resolved_paths = ()
+                if on_progress:
+                    on_progress("parse", 72, f"命中快照缓存（{len(files)} 个文件）")
+                return cached
+        if on_progress:
+            parts = []
+            if py_sources:
+                parts.append(f"{len(py_sources)} 个 Python")
+            if ts_sources:
+                parts.append(f"{len(ts_sources)} 个 TS/JS")
+            detail = " · ".join(parts) if parts else f"{len(files)} 个文件"
+            on_progress("parse", 48, f"正在解析符号与调用图（{detail}）…")
         if py_sources and ts_sources and self.typescript is not None:
             facts = self._extract_mixed(py_sources, ts_sources)
         else:
@@ -476,7 +525,6 @@ class AtlasEngine:
                 facts.append(self.typescript.extract(ts_sources))
             elif any(Path(path).suffix.lower() in _TS for path in ts_sources):
                 raise ValueError("Supply a trusted TypeScript extractor to scan TypeScript or JavaScript.")
-        revision = sha256(_json(files).encode("utf-8")).hexdigest()
         kinds = {key: _ordered_facts(facts, key) for key in ("nodes", "edges", "unresolved")}
         snapshot = Snapshot(str(self.root), revision, files, rules=rules, **kinds)
         self._cache(snapshot)
@@ -503,7 +551,7 @@ class AtlasEngine:
         directory = cache_directory(self.root, self.cache_root)
         target = directory / (snapshot.revision + ".json")
         row = {
-            "schema": ATLAS_SCHEMA_VERSION, "revision": snapshot.revision, "cacheVersion": _SNAPSHOT_CACHE_VERSION,
+            "version": ATLAS_GRAPH_VERSION, "revision": snapshot.revision, "cacheVersion": _SNAPSHOT_CACHE_VERSION,
             "cacheContext": self._snapshot_context,
             "files": snapshot.files, "nodes": snapshot.nodes, "edges": snapshot.edges,
             "unresolved": snapshot.unresolved, "rules": snapshot.rules,
@@ -538,20 +586,34 @@ def _check_bytes(raw, path, limits):
         raise BoundaryError(f"Source exceeds max_file_bytes: {path}")
 
 
+def normalize_source_bytes(raw: bytes) -> bytes:
+    """Normalize CRLF/CR line endings on text bytes so Git blobs and Windows checkouts match."""
+    if b"\r" not in raw or b"\0" in raw or raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return raw
+    return raw.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+
+
+def source_digest(raw: bytes) -> str:
+    """Return the canonical LF-normalized SHA-256 digest of source bytes."""
+    return sha256(normalize_source_bytes(raw)).hexdigest()
+
+
 def _source_text(raw, suffix):
     if suffix != ".py" and raw.startswith((b"\xff\xfe", b"\xfe\xff")):
-        return raw.decode("utf-16")
-    if b"\0" in raw:
+        text = raw.decode("utf-16")
+    elif b"\0" in raw:
         return None
-    if suffix == ".py":
+    elif suffix == ".py":
         encoding, _ = tokenize.detect_encoding(BytesIO(raw).readline)
-        return raw.decode(encoding)
-    try:
-        return raw.decode("utf-8-sig")
-    except UnicodeDecodeError:
-        if suffix in _TS:
-            raise
-        return None
+        text = raw.decode(encoding)
+    else:
+        try:
+            text = raw.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            if suffix in _TS:
+                raise
+            return None
+    return text.replace("\r\n", "\n").replace("\r", "\n") if "\r" in text else text
 
 
 def _change(old, new):
@@ -609,15 +671,7 @@ def _blast_radius(nodes, edges):
     return result
 
 
-def anchor_for(symbol, snapshot):
-    return {
-        "path": symbol["path"], "symbolId": symbol["id"],
-        "startLine": symbol["startLine"], "endLine": symbol["endLine"],
-        "sha256": snapshot.files[symbol["path"]],
-    }
-
-
-def graph_delta(before, after, *, run_id=None, validate=True):
+def graph_delta(before, after, *, run_id=None):
     """Compare two scoped snapshots using stable symbol identity and file digests."""
     if before.project_root != after.project_root:
         raise BoundaryError("Compare snapshots of the same logical project.")
@@ -645,24 +699,12 @@ def graph_delta(before, after, *, run_id=None, validate=True):
         if node["change"] == "added" and node["exported"] and node["kind"] in callable_kinds
         and node["id"] not in wired
     )
-    entrypoints = []
-    for node in nodes:
-        if node["change"] not in {"added", "modified"}:
-            continue
-        entrypoint = node.get("entrypoint")
-        if entrypoint is None and node["exported"] and node["kind"] in callable_kinds:
-            entrypoint = dict(kind="export", name=node["name"], signature=node.get("signature", node["name"]))
-        if entrypoint:
-            entrypoints.append(dict(entrypoint, id=node["id"], anchor=anchor_for(node, after), provenance="structure"))
-    report = {
-        "schema": ATLAS_SCHEMA_VERSION,
+    return {
+        "version": ATLAS_GRAPH_VERSION,
         "scope": {"projectRoot": after.project_root, "baseRevision": before.revision,
                   "headRevision": after.revision, "runId": run_id},
         "modules": modules,
         "codeGraph": {"nodes": nodes, "edges": edges, "files": files,
                       "blastRadius": _blast_radius(nodes, edges), "orphanSymbols": orphans,
                       "unresolved": list(after.unresolved)},
-        "behaviorPlane": {"bindings": [], "steps": [], "entrypoints": entrypoints, "deliverables": []},
-        "consistencyAlerts": [],
     }
-    return validate_atlas(report) if validate else report

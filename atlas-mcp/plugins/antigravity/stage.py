@@ -6,15 +6,35 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "atlas-core"))
+from atlas_core.shared_projects import shared_cache_root
 
 
 SERVER_KEY = "atlas"
-PLUGIN_VERSION = "0.1.6"
+PLUGIN_VERSION = "0.3.0"
 RUNNER = "atlas-mcp/run_atlas.py"
 HOOK = "atlas-mcp/atlas_mcp/antigravity_hook.py"
 TOOLS = (
-    "atlas_show_graph", "atlas_read_graph", "atlas_read_source", "atlas_refresh_graph", "atlas_home",
-    "atlas_read_graph_page", "atlas_update_worktree", "atlas_compare_master",
+    "atlas_show_graph",
+    "atlas_annotate",
+    "atlas_annotation_plan",
+    "atlas_pin_baseline",
+    "atlas_record_turn",
+    "atlas_read_graph",
+    "atlas_read_graph_page",
+    "atlas_select_scope",
+    "atlas_refresh_graph",
+    "atlas_poll_job",
+    "atlas_search",
+    "atlas_update_worktree",
+    "atlas_compare_master",
+    "atlas_home",
+    "atlas_list_shared_projects",
+    "atlas_open_shared_project",
+    "atlas_read_shared_project_page",
+    "atlas_search_shared_project",
 )
 
 
@@ -40,7 +60,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", type=Path, required=True, help="Atlas source root")
     parser.add_argument("--python", type=Path, required=True, help="Python executable")
-    parser.add_argument("--cache", type=Path, required=True, help="Atlas data directory outside project checkouts")
+    parser.add_argument("--cache", type=Path, help="Override the shared Atlas cache directory")
     parser.add_argument("--out", type=Path, required=True, help="New directory for the Antigravity plugin")
     parser.add_argument("--max-files", type=int, required=True)
     parser.add_argument("--max-file-bytes", type=int, required=True)
@@ -50,13 +70,15 @@ def main():
     parser.add_argument("--skip-untracked-under", type=Path)
     parser.add_argument("--respect-git-ignore-for", type=Path)
     parser.add_argument("--agy", type=Path, help="Trusted Antigravity CLI for local chat discovery")
-    parser.add_argument("--workspace-repository", action="append", nargs=2, type=Path, default=[],
-                        metavar=("WORKSPACE", "CHECKOUT"))
+    parser.add_argument(
+        "--workspace-repository", action="append", nargs=2, type=Path, default=[],
+        metavar=("WORKSPACE", "CHECKOUT"),
+    )
     args = parser.parse_args()
 
     try:
         source = args.source.resolve(strict=True)
-        cache = args.cache.resolve()
+        cache = shared_cache_root(args.cache)
         package = args.out.resolve()
         python = existing_file(args.python)
         if bool(args.node) != bool(args.typescript):
@@ -77,41 +99,80 @@ def main():
         if args.workspace_repository and not args.agy:
             raise ValueError("--workspace-repository requires --agy.")
         for workspace, checkout in args.workspace_repository:
-            launch.extend(["--workspace-repository", str(workspace.resolve(strict=True)),
-                           str(checkout.resolve(strict=True))])
+            launch.extend([
+                "--workspace-repository",
+                str(workspace.resolve(strict=True)),
+                str(checkout.resolve(strict=True)),
+            ])
         if args.node:
-            launch.extend(["--node", str(existing_file(args.node)),
-                           "--typescript", str(existing_file(args.typescript))])
-        for flag, path in (("--skip-untracked-under", args.skip_untracked_under),
-                           ("--respect-git-ignore-for", args.respect_git_ignore_for)):
+            launch.extend([
+                "--node", str(existing_file(args.node)),
+                "--typescript", str(existing_file(args.typescript)),
+            ])
+        for flag, path in (
+            ("--skip-untracked-under", args.skip_untracked_under),
+            ("--respect-git-ignore-for", args.respect_git_ignore_for),
+        ):
             if path is not None:
                 launch.extend([flag, str(path.resolve())])
-        assets = (RUNNER, "atlas-ui/living.js", "atlas-ui/living.css", "atlas-ui/mcp-app.js", "LICENSE")
+        assets = (RUNNER, "atlas-ui/viewer.js", "atlas-ui/viewer.css", "atlas-ui/mcp-app.js", "LICENSE")
         for asset in (*assets, HOOK):
             existing_file(source / asset)
+        shared_dir = Path(__file__).resolve().parent.parent / "shared"
+        shared_rule = existing_file(shared_dir / "AGENTS.md")
+        shared_skills = [
+            ("atlas-annotate", existing_file(shared_dir / "skills" / "atlas-annotate" / "SKILL.md")),
+            ("atlas-annotate-all", existing_file(shared_dir / "skills" / "atlas-annotate-all" / "SKILL.md")),
+        ]
         package.mkdir(parents=True)
 
         bundled_source = package / "source"
         for directory in ("atlas-core/atlas_core", "atlas-mcp/atlas_mcp"):
-            shutil.copytree(source / directory, bundled_source / directory,
-                            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+            shutil.copytree(
+                source / directory,
+                bundled_source / directory,
+                ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+            )
         for asset in assets:
             destination = bundled_source / asset
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source / asset, destination)
 
+        (package / "rules").mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(shared_rule, package / "rules" / "AGENTS.md")
+        for skill_name, skill_src in shared_skills:
+            skill_dest = package / "skills" / skill_name
+            skill_dest.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(skill_src, skill_dest / "SKILL.md")
+
         template = Path(__file__).parent
         manifest = json.loads((template / "plugin.json").read_text(encoding="utf-8"))
         manifest["version"] = PLUGIN_VERSION
         server = f"{manifest['name']}_{SERVER_KEY}"
+        cmd = hook_command(python, server, cache)
         save_json(package / "plugin.json", manifest)
         save_json(package / "mcp_config.json", {"mcpServers": {SERVER_KEY: {
-            "command": str(python), "args": launch, "enabledTools": enabled,
+            "command": str(python), "args": launch, "enabledTools": list(enabled),
         }}})
-        save_json(package / "hooks.json", {"atlas-worktree": {"PreToolUse": [{
-            "matcher": f"^(call_mcp_tool|mcp_{server}_atlas_show_graph)$",
-            "hooks": [{"type": "command", "command": hook_command(python, server, cache)}],
-        }]}})
+        save_json(package / "hooks.json", {
+            "atlas-lifecycle": {
+                "PreToolUse": [{
+                    "matcher": (
+                        f"^(call_mcp_tool|mcp_{server}_"
+                        "(atlas_show_graph|atlas_annotate|atlas_annotation_plan|atlas_pin_baseline|atlas_record_turn))$"
+                    ),
+                    "hooks": [{"type": "command", "command": cmd, "timeout": 10}],
+                }],
+                "PostToolUse": [{
+                    "matcher": (
+                        "^(edit_file|write_file|replace_file_content|multi_replace_file_content|"
+                        f"write_to_file|apply_patch|call_mcp_tool|mcp_{server}_atlas_record_turn)$"
+                    ),
+                    "hooks": [{"type": "command", "command": cmd, "timeout": 10}],
+                }],
+                "Stop": [{"type": "command", "command": cmd, "timeout": 10}],
+            }
+        })
         shutil.copyfile(template / "README.md", package / "README.md")
     except (OSError, ValueError) as error:
         parser.error(str(error))

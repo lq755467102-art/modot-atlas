@@ -1,25 +1,19 @@
 """Compare scoped working-copy source with a pinned local master commit."""
 
 from hashlib import sha256
-import os
 from pathlib import Path
 import re
 import subprocess
 
 from atlas_core.boundaries import checked_path, is_excluded, open_source, project_root
-from atlas_core.engine import _source_text
+from atlas_core.engine import _source_text, source_digest
 from atlas_core.git_compare import local_master_revision, unified_source_diff
+
+from .git_cli import run_git
 
 
 def _git(git, root, *args):
-    try:
-        return subprocess.run(
-            [git, "--no-optional-locks", "--no-replace-objects", "-C", str(root), *args],
-            env={**os.environ, "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""},
-            capture_output=True, check=False,
-        )
-    except OSError as error:
-        raise ValueError("无法启动 Git 来读取本地 master。") from error
+    return run_git(git, root, *args, local_only=True, error_message="无法启动 Git 来读取本地 master。")
 
 
 def master_snapshot(git, engine):
@@ -55,7 +49,7 @@ def comparison_rows(base, head):
 
 def _read_master(git, root, revision, path, fingerprint):
     result = _git(git, root, "cat-file", "blob", f"{revision}:{path}")
-    if result.returncode or sha256(result.stdout).hexdigest() != fingerprint:
+    if result.returncode or source_digest(result.stdout) != fingerprint:
         raise ValueError("无法读取与对照版本一致的 master 文件。")
     return result.stdout
 
@@ -75,7 +69,7 @@ def _read_working(root, path, fingerprint, byte_limit):
             data = stream.read(byte_limit + 1)
     except (OSError, ValueError) as error:
         raise ValueError("无法读取对照时的工作树文件，请刷新后重试。") from error
-    if len(data) > byte_limit or sha256(data).hexdigest() != fingerprint:
+    if len(data) > byte_limit or source_digest(data) != fingerprint:
         raise ValueError("当前文件与对照时的工作树不一致，请刷新后重试。")
     return data
 

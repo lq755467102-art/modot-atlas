@@ -108,6 +108,16 @@ class AtlasMasterCompareTests(unittest.TestCase):
             with self.subTest(path=path), self.assertRaisesRegex(ValueError, "工作树不一致"):
                 self.diff(oid, base, head, path)
 
+    def test_crlf_working_copy_matches_lf_git_blob_without_false_changes(self):
+        _, base = master_snapshot(self.git, self.engine)
+        # Simulate Windows core.autocrlf checkout: rewrite unchanged tracked files with CRLF.
+        for name in ("same.py", "changed file.py", "removed.py"):
+            raw = (self.root / name).read_bytes()
+            (self.root / name).write_bytes(raw.replace(b"\n", b"\r\n"))
+        head = self.engine.scan()
+        self.assertEqual([], comparison_rows(base, head))
+        self.assertEqual(base.files, head.files)
+
 
 if __name__ == "__main__":
     unittest.main()

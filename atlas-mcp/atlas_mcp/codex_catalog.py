@@ -2,8 +2,8 @@
 
 from pathlib import Path
 
+from . import ServiceError
 from .catalog import CatalogProcess, GitWorktrees, selected_worktree
-from .service import ServiceError
 
 
 _UNAVAILABLE = "无法读取 Codex 聊天，请稍后重试。"

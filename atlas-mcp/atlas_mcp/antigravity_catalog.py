@@ -6,9 +6,9 @@ import re
 from urllib.parse import unquote
 from uuid import UUID
 
+from . import ServiceError
 from .antigravity_hook import worktree_ticket
 from .catalog import CatalogProcess, GitWorktrees, selected_worktree, sort_worktrees
-from .service import ServiceError
 
 
 _UNAVAILABLE = "无法读取 Antigravity 聊天，请稍后重试。"
@@ -113,7 +113,13 @@ class AntigravityCatalog:
         if checkout is not None:
             return self._git.list(checkout, current=checkout, include_dates=include_dates)
         listed = {}
-        for repository in self._workspace_repositories.get(_workspace_key(directory), ()):
+        configured = self._workspace_repositories.get(_workspace_key(directory))
+        if configured is not None:
+            candidates = configured
+        else:
+            from .session import _discover_nested_repos
+            candidates = tuple(_discover_nested_repos(directory, self._git.git, max_depth=3))
+        for repository in candidates:
             try:
                 root = self._git.checkout(repository)
                 if _workspace_key(root) != _workspace_key(repository):
