@@ -12,6 +12,7 @@ from .annotations import (
     StructuralIndex,
     fingerprint_stale,
     module_fingerprint,
+    relation_fingerprint,
     relation_stale,
     symbol_fingerprint,
 )
@@ -380,62 +381,141 @@ def _module_facts(paths: list[str], file_in_deg: Counter[str], symbols_by_path: 
     return facts
 
 
-def _boundary_violations(rules: dict, pair_edges: dict[tuple[str, str], dict], path_to_mod: dict[str, str]) -> list[dict]:
-    violations: list[dict] = []
+def _boundary_violations(rules: dict, pairs, path_to_mod: dict[str, str]) -> dict[tuple, dict]:
+    """Index violations by rule and file pair, independent of the number of calls."""
+    violations = {}
     allow = rules.get("allow")
     deny = rules.get("deny") or []
     sensitive = rules.get("sensitive") or []
-
+    if allow is None and not deny and not sensitive:
+        return violations
     allow_set = {(r["from"], r["to"]) for r in allow} if allow is not None else None
-    seen: set[tuple] = set()
-    for (sp, dp), rec in sorted(pair_edges.items()):
-        if rec.get("added", 0) <= 0:
-            continue
+    for sp, dp in sorted(pairs):
         sm, dm = path_to_mod.get(sp), path_to_mod.get(dp)
+        info = dict(kind="boundary", path=sp, targetPath=dp, source="static")
         if allow_set is not None and sm and dm and sm != dm and (sm, dm) not in allow_set:
-            key = ("allow", sp, dp)
-            if key not in seen:
-                seen.add(key)
-                violations.append({
-                    "kind": "boundary",
-                    "severity": "high",
-                    "path": sp,
-                    "targetPath": dp,
-                    "source": "static",
-                    "note": f"新增跨板块依赖 {sm} -> {dm}（不在 atlas.boundaries.json allow 规则中）",
-                })
+            violations["allow", sp, dp] = dict(
+                info, severity="high", note=f"跨板块依赖 {sm} -> {dm}（不在 atlas.boundaries.json allow 规则中）",
+            )
         for rule in deny:
             if sm != rule.get("from"):
                 continue
             hit = (dm == rule.get("to")) if "to" in rule else path_matches(dp, rule["toPath"])
             if hit:
-                key = ("deny", sp, dp)
-                if key not in seen:
-                    seen.add(key)
-                    violations.append({
-                        "kind": "boundary",
-                        "severity": "high",
-                        "path": sp,
-                        "targetPath": dp,
-                        "source": "static",
-                        "note": f"新增禁止依赖 {sp} -> {dp}（触发 deny 边界规则）",
-                    })
+                violations["deny", sp, dp] = dict(
+                    info, severity="high", note=f"禁止依赖 {sp} -> {dp}（触发 deny 边界规则）",
+                )
         for s_rule in sensitive:
             if any(path_matches(dp, prefix) for prefix in s_rule["paths"]) and not any(
                 path_matches(sp, prefix) for prefix in s_rule["paths"]
             ):
-                key = ("sensitive", sp, dp, s_rule["label"])
-                if key not in seen:
-                    seen.add(key)
-                    violations.append({
-                        "kind": "boundary",
-                        "severity": "warn",
-                        "path": sp,
-                        "targetPath": dp,
-                        "source": "static",
-                        "note": f"新增对敏感区域「{s_rule['label']}」的引用（{sp} -> {dp}）",
-                    })
-    return violations[:16]
+                violations["sensitive", sp, dp, s_rule["label"]] = dict(
+                    info, severity="warn", note=f"对敏感区域「{s_rule['label']}」的引用（{sp} -> {dp}）",
+                )
+    return violations
+
+
+def _change_projection(
+    before, delta, by_id, modules, submodules, removed_paths, old_modules, annotations,
+) -> dict:
+    """Keep only changed functions and the endpoints of added/removed static relations.
+
+    The architecture omits deleted files and links. Work from both snapshots here so
+    an old caller can still point at a deleted definition, with its original location.
+    """
+    old = {node["id"]: node for node in before.nodes}
+    old_submodules = {}
+    if removed_paths:
+        groups = submodule_paths_map(before, annotations=annotations)
+        old_submodules = {path: sid for sid, paths in groups.items() for path in paths}
+    groups = {
+        path: dict(moduleId=old_modules.get(path, "root"), submoduleId=old_submodules.get(path))
+        for path in removed_paths
+    }
+    links = {}
+    endpoints = set()
+    for edge in delta["edges"]:
+        # graph_delta has already matched occurrences by caller, target and kind.
+        # A line offset alone marks a matched occurrence modified, not added.
+        change = edge["change"]
+        if change not in {"added", "removed"}:
+            continue
+        source, target, kind = edge["source"], edge["target"], edge["kind"]
+        sp, dp = by_id[source]["path"], by_id[target]["path"]
+        if sp == dp and kind == "export":
+            continue  # The extractor marks declarations as exported, not called.
+        key = (source, target, kind, change)
+        if key not in links:
+            links[key] = dict(
+                source=source, target=target, kind=kind, change=change, line=edge["line"],
+                sourcePath=sp, targetPath=dp, count=0,
+            )
+        links[key]["count"] += 1
+        endpoints.update((source, target))
+
+    nodes = []
+    for node in delta["nodes"]:
+        sid, path = node["id"], node["path"]
+        change = node["change"]
+        # Changes to line numbers do not mean that every subsequent function changed.
+        if change == "modified" and node.get("fingerprint") == old[sid].get("fingerprint"):
+            change = "unchanged"
+        if sid not in endpoints and (change == "unchanged" or node["kind"] not in _CALLABLE_KINDS):
+            continue
+        fields = {k: node[k] for k in ("id", "path", "name", "qualifiedName", "kind", "startLine", "endLine")}
+        group = groups.get(path) or dict(moduleId=modules.get(path, "root"), submoduleId=submodules.get(path))
+        nodes.append(dict(fields, **group, change=change))
+    return {
+        "available": True, "nodes": nodes, "edges": list(links.values()),
+        "removedFiles": [dict(path=p, **group, change="removed") for p, group in groups.items()],
+        "risks": [],
+    }
+
+
+def _unwired(snapshot):
+    """Static clue only. An exported symbol may have callers outside the repository."""
+    called = {edge["target"] for edge in snapshot.edges if edge["kind"] in _CALL_EDGES}
+    return {
+        node["id"] for node in snapshot.nodes
+        if node["kind"] in _CALLABLE_KINDS and node["exported"]
+        and "entrypoint" not in node and node["id"] not in called
+    }
+
+
+def _scoped_risks(before, after, boundaries, old_modules, by_id, risks, changed_files, change_map):
+    """Return repository clues and the subset introduced by this comparison separately."""
+    current = list(boundaries.values())
+    introduced = change_map["risks"]
+    compare = change_map["available"]
+    if compare and boundaries:
+        old_pairs = set()
+        for edge in before.edges:
+            sp, dp = by_id[edge["source"]]["path"], by_id[edge["target"]]["path"]
+            if sp != dp:
+                old_pairs.add((sp, dp))
+        prior = _boundary_violations(before.rules, old_pairs, old_modules)
+        introduced.extend(row for key, row in boundaries.items() if key not in prior)
+
+    prior_unwired = _unwired(before) if compare else set()
+    for sid in sorted(_unwired(after)):
+        node = by_id[sid]
+        row = dict(
+            kind="orphan", severity="warn", source="static", path=node["path"], symbolId=sid,
+            note=f"导出符号 {node['name']} 未找到仓库内的静态调用方",
+        )
+        current.append(row)
+        if compare and sid not in prior_unwired:
+            introduced.append(row)
+    if compare:
+        changed_ids = {n["id"] for n in change_map["nodes"] if n["change"] != "unchanged"}
+        for row in risks:
+            kind, sid = row["kind"], row.get("symbolId")
+            if kind == "effect" or (kind == "bypass" and sid in changed_ids):
+                introduced.append(row)
+            elif kind == "ai_risk" and not row["stale"] and row["path"] in changed_files:
+                if not sid or (sid in changed_ids and by_id[sid]["path"] == row["path"]):
+                    introduced.append(row)
+    return current
 
 
 def _synthesize_static_flows(
@@ -573,13 +653,30 @@ def _synthesize_static_flows(
     return flows
 
 
-def build_graph(before, after, *, annotations=None, turn_bundle=None, run_id=None) -> dict:
+def build_graph(
+    before,
+    after,
+    *,
+    annotations=None,
+    turn_bundle=None,
+    run_id=None,
+    legacy_before=None,
+    legacy_relation_baselines: dict[str, str] | None = None,
+    verified_legacy_keys: set[str] | None = None,
+    observed_legacy_baselines: dict[str, str] | None = None,
+    comparison_available: bool | None = None,
+) -> dict:
     """Build 4D->3D->2D->1D architecture graph + orthogonal impact + hybrid change flows."""
     delta = graph_delta(before, after, run_id=run_id)
     code_graph = delta["codeGraph"]
     nodes = code_graph["nodes"]
     edges = code_graph["edges"]
     raw_files = code_graph["files"]
+    # A first scan without a Git revision may use the current snapshot or an
+    # empty placeholder. The host can identify a verified empty baseline explicitly.
+    if comparison_available is None:
+        comparison_available = before is not after and bool(before.files or turn_bundle)
+    change_map = dict(available=comparison_available, nodes=[], edges=[], removedFiles=[], risks=[])
 
     file_change: dict[str, str] = {}
     file_fp: dict[str, str] = dict(after.files)
@@ -637,6 +734,8 @@ def build_graph(before, after, *, annotations=None, turn_bundle=None, run_id=Non
                 "files": [],
                 "fileEdges": [],
                 "changeFlows": [],
+                "changeMap": change_map,
+                "architectureRisks": [],
                 "risks": [],
                 "stats": {"fileCount": 0, "changedFileCount": 0, "moduleCount": 0, "changedModuleCount": 0},
             },
@@ -786,6 +885,8 @@ def build_graph(before, after, *, annotations=None, turn_bundle=None, run_id=Non
                     item["fingerprint"],
                     struct_index.fingerprint(live_sub_paths),
                     legacy_fp=module_fingerprint(live_sub_paths, file_fp),
+                    saved_path_fps=item.get("pathFps"),
+                    current_path_fps=struct_index.path_boundary_map(live_sub_paths) if item.get("pathFps") else None,
                 )
                 enriched_ai.append({**item, "stale": stale})
             subs = discover_3d_submodules(mid, paths, pair_edges, ai_submodules=enriched_ai)
@@ -1013,7 +1114,13 @@ def build_graph(before, after, *, annotations=None, turn_bundle=None, run_id=Non
             custom_name = ai_rec.get("name")
             capabilities = list(ai_rec.get("capabilities") or [])
             source = "ai"
-            stale = fingerprint_stale(ai_rec["fingerprint"], mod_fp, legacy_fp=legacy_mod_fp)
+            stale = fingerprint_stale(
+                ai_rec["fingerprint"],
+                mod_fp,
+                legacy_fp=legacy_mod_fp,
+                saved_path_fps=ai_rec.get("pathFps"),
+                current_path_fps=struct_index.path_boundary_map(paths) if ai_rec.get("pathFps") else None,
+            )
         elif config_desc:
             summary = config_desc
             source = "config"
@@ -1136,21 +1243,113 @@ def build_graph(before, after, *, annotations=None, turn_bundle=None, run_id=Non
             "externalOut": ext_out_rows,
         })
 
+    mod_paths_lookup = {m["id"]: m["paths"] for m in modules_out}
+    mod_fresh_lookup = {m["id"]: (m["annotationSource"] == "ai" and not m["stale"]) for m in modules_out}
+    sub_paths_lookup = {s["id"]: s["paths"] for s in submodules_out}
+    sub_fresh_lookup = {s["id"]: (s["annotationSource"] == "ai" and not s["stale"]) for s in submodules_out}
+    before_struct_index = (
+        StructuralIndex(before)
+        if ann_relations and before is not after and getattr(before, "revision", None) != getattr(after, "revision", None)
+        else None
+    )
+    before_mod_paths_lookup = module_paths_map(before) if before_struct_index is not None else None
+    before_sub_paths_lookup = submodule_paths_map(before) if before_struct_index is not None else None
+    legacy_before_struct_index = legacy_before_mod_paths_lookup = legacy_before_sub_paths_lookup = None
+    if ann_relations and legacy_before is not None:
+        if legacy_before.revision == after.revision:
+            legacy_before_struct_index = struct_index
+            legacy_before_mod_paths_lookup, legacy_before_sub_paths_lookup = mod_paths_lookup, sub_paths_lookup
+        elif legacy_before is before:
+            legacy_before_struct_index = before_struct_index
+            legacy_before_mod_paths_lookup = before_mod_paths_lookup
+            legacy_before_sub_paths_lookup = before_sub_paths_lookup
+        else:
+            legacy_before_struct_index = StructuralIndex(legacy_before)
+            legacy_before_mod_paths_lookup = module_paths_map(legacy_before)
+            legacy_before_sub_paths_lookup = submodule_paths_map(legacy_before, annotations=annotations)
+    sym_fp_live = {
+        s["id"]: symbol_fingerprint(s, file_fp)
+        for s in nodes
+        if s.get("change") != "removed" and s["path"] in file_fp
+    } if ann_relations else {}
+
     def _relation_note(
         src_id: str,
         dst_id: str,
         fp_lookup: dict[str, str],
         legacy_lookup: dict[str, str] | None = None,
+        paths_lookup: dict[str, list[str]] | None = None,
+        fresh_lookup: dict[str, bool] | None = None,
+        before_paths_lookup: dict[str, list[str]] | None = None,
+        legacy_before_paths_lookup: dict[str, list[str]] | None = None,
     ) -> tuple[str, bool]:
         rec = ann_relations.get(f"{src_id}->{dst_id}")
         if not rec:
             return "", False
+        boundary_fp = None
+        boundary_changed = False
+        if paths_lookup and src_id in paths_lookup and dst_id in paths_lookup:
+            src_paths = paths_lookup[src_id]
+            dst_paths = paths_lookup[dst_id]
+            boundary_fp = struct_index.relation_boundary_fingerprint(src_paths, dst_paths)
+            if not rec["fingerprint"].startswith("rel:"):
+                # 旧标注只记了两端的结构。必须匹配当时的结构，才能用那一版调用关系纠正误记。
+                legacy_key = f"{src_id}->{dst_id}\0{rec['fingerprint']}"
+                pinned_bfp = (legacy_relation_baselines or {}).get(legacy_key)
+
+                def matching_boundary(index, paths):
+                    if index is None or not paths:
+                        return None
+                    src, dst = paths.get(src_id), paths.get(dst_id)
+                    if not src or not dst:
+                        return None
+                    if relation_fingerprint(index.fingerprint(src), index.fingerprint(dst)) != rec["fingerprint"]:
+                        return None
+                    return index.relation_boundary_fingerprint(src, dst)
+
+                if legacy_before_struct_index is not None and legacy_key not in (verified_legacy_keys or ()):
+                    historical = matching_boundary(legacy_before_struct_index, legacy_before_paths_lookup)
+                    if historical:
+                        pinned_bfp = historical
+                        if observed_legacy_baselines is not None:
+                            observed_legacy_baselines[legacy_key] = historical
+                # 本次差异的起点只能用于本次比较，不一定是写下白话的版本。
+                reference = pinned_bfp or matching_boundary(before_struct_index, before_paths_lookup)
+                boundary_changed = bool(reference and reference != boundary_fp)
+                # 已核对的调用边和目标签名比文件字节更精确。注释改动可以
+                # 让文件说明过期，但不能推翻一条仍有相同调用依据的关系。
+                if not reference:
+                    dst_set = set(dst_paths)
+                    for sp in src_paths:
+                        for dp, src_sym, dst_sym, _ in struct_index.cross_edges_by_src.get(sp, ()):
+                            if dp not in dst_set:
+                                continue
+                            f_src = ann_files.get(sp)
+                            f_dst = ann_files.get(dp)
+                            if (f_src and f_src["fingerprint"] != file_fp.get(sp)) or (
+                                f_dst and f_dst["fingerprint"] != file_fp.get(dp)
+                            ):
+                                boundary_changed = True
+                                break
+                            s_src = ann_symbols.get(src_sym)
+                            s_dst = ann_symbols.get(dst_sym)
+                            if (s_src and s_src["fingerprint"] != sym_fp_live.get(src_sym) and s_src["fingerprint"] != file_fp.get(sp)) or (
+                                s_dst and s_dst["fingerprint"] != sym_fp_live.get(dst_sym) and s_dst["fingerprint"] != file_fp.get(dp)
+                            ):
+                                boundary_changed = True
+                                break
+                        if boundary_changed:
+                            break
+        endpoints_fresh = bool(fresh_lookup and fresh_lookup.get(src_id) and fresh_lookup.get(dst_id))
         stale = relation_stale(
             rec["fingerprint"],
             fp_lookup.get(src_id),
             fp_lookup.get(dst_id),
             legacy_src_fp=legacy_lookup.get(src_id) if legacy_lookup else None,
             legacy_dst_fp=legacy_lookup.get(dst_id) if legacy_lookup else None,
+            boundary_fp=boundary_fp,
+            boundary_changed=boundary_changed,
+            endpoints_fresh=endpoints_fresh,
         )
         return rec["summary"], stale
 
@@ -1174,7 +1373,10 @@ def build_graph(before, after, *, annotations=None, turn_bundle=None, run_id=Non
     relations_out = []
     for sm, dm in sorted(kept_pairs):
         rec = mod_edges[(sm, dm)]
-        label, label_stale = _relation_note(sm, dm, mod_fp_map, mod_legacy_fp_map)
+        label, label_stale = _relation_note(
+            sm, dm, mod_fp_map, mod_legacy_fp_map, mod_paths_lookup, mod_fresh_lookup,
+            before_mod_paths_lookup, legacy_before_mod_paths_lookup,
+        )
         breakdown = sorted(
             rec["subBreakdown"].values(),
             key=lambda item: (-item["weight"], item["fromSub"] or "", item["toSub"] or ""),
@@ -1195,7 +1397,10 @@ def build_graph(before, after, *, annotations=None, turn_bundle=None, run_id=Non
                       else ("modified" if rec["added"] > 0 else "unchanged"),
         })
     for sm, dm in protocol_pairs:
-        label, label_stale = _relation_note(sm, dm, mod_fp_map, mod_legacy_fp_map)
+        label, label_stale = _relation_note(
+            sm, dm, mod_fp_map, mod_legacy_fp_map, mod_paths_lookup, mod_fresh_lookup,
+            before_mod_paths_lookup, legacy_before_mod_paths_lookup,
+        )
         relations_out.append({
             "from": sm,
             "to": dm,
@@ -1214,7 +1419,10 @@ def build_graph(before, after, *, annotations=None, turn_bundle=None, run_id=Non
     # 3D submodule relations (intra-module).
     sub_relations_out = []
     for (mid, ss, ds), rec in sorted(sub_edges.items()):
-        label, label_stale = _relation_note(ss, ds, sub_fp_map, sub_legacy_fp_map)
+        label, label_stale = _relation_note(
+            ss, ds, sub_fp_map, sub_legacy_fp_map, sub_paths_lookup, sub_fresh_lookup,
+            before_sub_paths_lookup, legacy_before_sub_paths_lookup,
+        )
         sub_relations_out.append({
             "moduleId": mid,
             "from": ss,
@@ -1457,7 +1665,12 @@ def build_graph(before, after, *, annotations=None, turn_bundle=None, run_id=Non
                 "note": f"{sym['name']} 新增敏感副作用：{', '.join(added_eff)}",
             })
 
-    boundary_viols = _boundary_violations(after.rules, pair_edges, path_to_mod)
+    boundaries = _boundary_violations(after.rules, pair_edges, path_to_mod)
+    # Keep the impact summary and existing flow annotations on their original rules.
+    boundary_viols = [
+        dict(row, note="新增" + row["note"]) for row in boundaries.values()
+        if pair_edges[row["path"], row["targetPath"]]["added"]
+    ][:16]
     risks.extend(boundary_viols)
 
     # Merge AI turn risks & flows (if a recorded turn/batch bundle is active).
@@ -1473,6 +1686,10 @@ def build_graph(before, after, *, annotations=None, turn_bundle=None, run_id=Non
             "beforeAfter": turn_bundle.get("beforeAfter"),
             "turnCount": turn_bundle.get("turnCount", 1),
         }
+        # Original ledger times are UTC. A topic spans records, not task runtime.
+        for key in ("createdAt", "firstAt", "latestAt"):
+            if turn_bundle.get(key):
+                turn_meta[key] = turn_bundle[key]
         recorded_fps = turn_bundle.get("headFiles") or {}
         for r_item in turn_bundle.get("risks") or ():
             r_path = r_item["path"]
@@ -1524,6 +1741,14 @@ def build_graph(before, after, *, annotations=None, turn_bundle=None, run_id=Non
                     "steps": steps_out,
                 })
 
+    old_modules = {path: mid for mid, _, paths in before_modules for path in paths}
+    if comparison_available:
+        change_map = _change_projection(
+            before, code_graph, sym_by_id, path_to_mod, path_to_sub, removed_code_paths, old_modules, annotations,
+        )
+    architecture_risks = _scoped_risks(
+        before, after, boundaries, old_modules, sym_by_id, risks, changed_file_set, change_map,
+    )
     change_flows = ai_flows or _synthesize_static_flows(
         changed_files, symbols_by_path, sym_by_id, call_out, call_in, path_to_mod, path_to_sub,
     )
@@ -1613,6 +1838,8 @@ def build_graph(before, after, *, annotations=None, turn_bundle=None, run_id=Non
             "files": files_out,
             "fileEdges": file_edges_out,
             "changeFlows": change_flows,
+            "changeMap": change_map,
+            "architectureRisks": architecture_risks,
             "risks": risks,
             "stats": {
                 "fileCount": len(live_paths),

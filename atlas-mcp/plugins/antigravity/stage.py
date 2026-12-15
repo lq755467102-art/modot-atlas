@@ -13,7 +13,6 @@ from atlas_core.shared_projects import shared_cache_root
 
 
 SERVER_KEY = "atlas"
-PLUGIN_VERSION = "0.3.0"
 RUNNER = "atlas-mcp/run_atlas.py"
 HOOK = "atlas-mcp/atlas_mcp/antigravity_hook.py"
 TOOLS = (
@@ -147,7 +146,6 @@ def main():
 
         template = Path(__file__).parent
         manifest = json.loads((template / "plugin.json").read_text(encoding="utf-8"))
-        manifest["version"] = PLUGIN_VERSION
         server = f"{manifest['name']}_{SERVER_KEY}"
         cmd = hook_command(python, server, cache)
         save_json(package / "plugin.json", manifest)

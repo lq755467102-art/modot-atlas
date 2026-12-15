@@ -36,12 +36,12 @@ In Vibe Coding, an AI agent can modify dozens of files and thousands of lines in
 
 ## ✨ Key Features
 
-### 1. Change-Flow-First Review with Orthogonal Impact Sizing
-Whenever changes exist, Atlas opens directly on **Change Flow** and separates *what kind of change* from *how big the blast radius is*:
+### 1. Change-Flow & Layered Change Maps + Cross-Worktree Repository Timeline
+Whenever changes exist, Atlas opens directly on **Change Flow & Layered Change Maps** and separates *what kind of change* from *how big the blast radius is*:
 - **Change Kind**: `behavior` (UX / business logic) · `fix` (bug fix) · `architecture` (structural refactor)
 - **Impact Scale**: `local` (single module) · `cross_module` (multi-module) · `architectural` (high-impact / structural)
 
-Small local changes focus cleanly on the Before → After behavior story without throwing a heavy skeleton in your face; cross-module and architectural edits automatically surface the **impact skeleton, added/retired modules, orphan exports, new side effects, and untouched bypass callers**.
+Small local changes focus cleanly on the Before → After behavior story without throwing a heavy skeleton in your face; larger edits unlock **4-layer Change Maps (drill changed modules → submodules → files → functions with added/removed edges only), prior-snapshot source viewing for removed symbols, and separate Turn Risk vs. Architecture Risk views** — plus a **Repository Timeline** that browses recorded turns across sibling Git worktrees (`repo:` scopes) with one-click return to your workspace.
 
 ### 2. Four-Layer Progressive Canvas (Functional → Structural → Code → Function)
 Reads naturally **left (Entrypoints & UI) → right (Core Backbone → Engine & Infra)** with smooth **wheel zoom, drag-to-pan, and double-click drill-down**:
@@ -54,7 +54,7 @@ Reads naturally **left (Entrypoints & UI) → right (Core Backbone → Engine & 
 Hardened on real **1,100+ source-file / 9,300+ symbol** mixed Python + TypeScript monorepos:
 - **Staged Progress Bar & Warm Cache**: Real-time phase progress during scans and refreshes, sub-second warm reopens, and automatic Windows CRLF → LF normalization to eliminate false diffs.
 - **Dense-Repo Calm Controls**: Automatic 1D class method folding, 18-symbol core shelf with expandable overflow, on-demand per-file symbol loading (`fileSymbols`), and server-side whole-repo search (`/`).
-- **True Dual-Theme, Bilingual ZH/EN UI & Narrow-Pane Responsive Layout**: 100% semantic CSS tokens (enforced by an automated zero-hardcoded-color test gate; immune to dark host CSS variable leakage), one-click Dark/Light toggle (`☀ / ☾`) and Chinese/English UI toggle (`中 / EN`, auto-syncing host locale), full keyboard accessibility, and smooth adaptation down to `~520px` side panes.
+- **Floating Canvas Dock, Resizable Inspector & Bilingual Dual-Theme UI**: Streamlined header + floating canvas controls maximize graph area, while the Inspector docks **right / bottom / floating** with drag-to-resize. Built on 100% semantic CSS tokens (automated zero-hardcoded-color gate, immune to dark host variable leakage), one-click Dark/Light (`☀ / ☾`) and Chinese/English (`中 / EN`, auto-syncing host locale), full keyboard navigation, and narrow-pane (`~520px`) overlay avoidance.
 
 ### 4. Built-In Agent Automation Loop (Rules + Skills + Hooks)
 Atlas ships with everything your coding agent needs to stay in sync automatically:
@@ -218,7 +218,7 @@ Full-repo 4D→1D annotations are valuable — Atlas ships with a built-in cross
 
 - **Shared by Default**: `shared_cache_root()` automatically resolves to a unified local directory (`%LOCALAPPDATA%\Modot-Atlas\shared-cache` on Windows; overridable via `MODOT_ATLAS_SHARED_CACHE` or `--cache`), so Antigravity and Codex share data out of the box with zero manual setup.
 - **Cross-Host Preview & Warm Start**: Every repository opened in one host publishes to the shared library. From another host, click **Shared Projects** in the sub-bar to inspect its graph and semantic notes immediately, watch live updates, and copy the checkout path; opening the same repo in its live worktree also renders the shared preview immediately while verifying live changes in the background.
-- **Portable & Fine-Grained Staleness**: `annotations.json` carries zero session IDs or host coupling; editing a single function only stales that symbol and affected module boundaries while untouched sibling functions stay fresh.
+- **Cross-Worktree Annotation Inheritance & Anti-Jitter Fingerprints**: Sibling worktrees and branches of the same repository inherit shared base annotations automatically while keeping local overrides; drift-tolerant structural and call-baseline verification prevents false staleness on comment/formatting edits while catching genuine call switches accurately, backed by overview fast-path caching and batched streaming UTF-8 symbol serialization.
 
 ---
 
@@ -242,7 +242,7 @@ modot-atlas/
 │       └── git_compare.py       # Local Git HEAD / master snapshots & unified diffs
 ├── atlas-mcp/         # Pure MCP App server, Antigravity & Codex adapters, plugin staging scripts
 ├── atlas-ui/          # Zero-dependency spatial canvas (viewer.js / viewer.css / mcp-app.js)
-└── tools/             # 89 automated tests (82 Python + 7 Node viewer, bilingual & CSS gates)
+└── tools/             # 135 automated tests (112 Python + 23 Node viewer, change-map, bilingual & CSS gates)
 ```
 
 ### Local-First Security Guarantees
@@ -261,10 +261,10 @@ Run the full test suite from the repository root (Python core, MCP protocol, cha
 $env:MODOT_ATLAS_NODE = 'C:\Program Files\nodejs\node.exe'
 $env:MODOT_ATLAS_COMPILER = 'C:\path\to\typescript\lib\typescript.js'
 
-# 1. Viewer UI, MCP App bridge, bilingual zero-CJK & dual-theme zero-hardcode gate (7/7)
+# 1. Viewer UI, MCP App bridge, layered change maps, bilingual zero-CJK & dual-theme gate (23/23)
 node --test tools/test_atlas_viewer.mjs
 
-# 2. Core analysis engine, 4-layer graph, shared library, turn ledger & MCP server tests (82/82)
+# 2. Core engine, 4-layer graph, change maps, shared library, turn ledger & MCP server tests (112 tests)
 python -X utf8 -B -m unittest discover -s tools -p "test_atlas_*.py" -v
 ```
 

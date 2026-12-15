@@ -1,26 +1,25 @@
-# 在本机 Codex 安装 Modot Atlas
+# 在本机 Codex 安装 Atlas
 
-这个目录提供 Codex 本地 MCP App 插件清单与生成脚本，支持跟随各条聊天的工作树（`--session-project`），也可以固定读取指定项目（`--project`）。
-
-## 跟随工作树使用
-
-生成插件时传入 `--session-project --git $Git`（省略 `--project`）。打开项目聊天后，在内容区新建标签选择「Atlas 图谱」，或在左侧常驻入口从本机 Codex 聊天中选择会话与工作树。
-
-在 Atlas 点「共享项目」可预览其他本机宿主已经保存的图谱和白话，也能复制实际检出目录。各宿主默认使用同一缓存目录。Windows 默认值是 `%LOCALAPPDATA%/Modot-Atlas/shared-cache`，通过 `--cache` 可明确指向另一个共用位置。
-
-- 界面提供统一搜索（同时定位板块、文件与符号）、L1→L2→L3 调用与源码追踪、统一「改动 / 对比 master」侧栏与 unified diff 查看。
-- 模型可调用 `atlas_show_graph` 打开图谱，也可调用 `atlas_annotate` 为真实模块或文件记录简短说明（随源码指纹自动标脏）。
-- 生成插件时可选 `--codex` / `--codex-home` 启用侧栏会话列表；可选 `--skip-untracked-under <目录>` 跳过特定顶层目录中的未跟踪临时文件；可选 `--respect-git-ignore-for <工作树>` 沿用 Git 忽略规则。
-
-## 生成示例本地市场
+在 Modot Atlas 源码仓库根目录打开 PowerShell（母项目 [Modot 仓库](https://github.com/lq755467102-art/my-agent) 也提供同源安装流程）。安装需要支持 MCP Apps 的 Codex 桌面端、Python 和 Git。下面使用能从 `PATH` 找到的程序；程序没有加入 `PATH` 时，把对应变量换成实际可执行文件的绝对路径。
 
 ```powershell
-& $AtlasPython .\atlas-mcp\plugins\codex\stage.py --source $AtlasSource --python $AtlasPython `
-  --project (Join-Path $AtlasSource 'atlas-mcp/example') --cache $AtlasCache `
-  --out $LocalMarketplace --max-files 100 --max-file-bytes 1048576 `
-  --node $Node --typescript $TypeScriptCompiler
-codex plugin marketplace add $LocalMarketplace
-codex plugin add modot-atlas@modot-atlas-local
+$AtlasSource = (Resolve-Path .).Path
+$Python = (Get-Command python.exe -CommandType Application | Select-Object -First 1).Source
+$Git = (Get-Command git.exe -CommandType Application | Select-Object -First 1).Source
+$Codex = (Get-Command codex.exe -CommandType Application | Select-Object -First 1).Source
+$Marketplace = Join-Path $env:LOCALAPPDATA ('atlas-codex-' + [guid]::NewGuid().ToString('N'))
+
+& $Python atlas-mcp/plugins/codex/stage.py --source $AtlasSource --python $Python `
+  --session-project --git $Git --codex $Codex --out $Marketplace `
+  --max-files 50000 --max-file-bytes 4194304
+& $Codex plugin marketplace add $Marketplace
+& $Codex plugin add modot-atlas@modot-atlas-local
 ```
 
-`$LocalMarketplace` 需指向新目录，`$AtlasCache` 与插件清单都应放在被扫描项目之外。更新插件后，重启 Codex 以加载新进程。
+安装后重开 Codex。点左侧「Atlas 图谱」可选择聊天和检出目录，也可以在项目聊天右侧的新建标签菜单选择「Atlas 图谱」。`--codex` 用于让左侧 Atlas 读取本机聊天列表。
+
+点「共享项目」可预览其他宿主已保存的图谱与白话，并复制实际检出目录。默认缓存与其他宿主一致（Windows 默认 `%LOCALAPPDATA%\Modot-Atlas\shared-cache`）。在同一台电脑上自定义缓存时，请让各插件的 `--cache` 指向同一个目录。
+
+请保留克隆目录，Codex 从该处启动 Atlas 服务。升级时，先用新版源码将插件生成到新目录，再运行 `codex plugin marketplace remove modot-atlas-local`，重新添加生成的本机市场并安装插件，最后重开 Codex。
+
+仅体验示例时，可把 `--session-project` 和 `--codex $Codex` 改为 `--project (Join-Path $AtlasSource 'atlas-mcp/example')`。需要 JavaScript 或 TypeScript 符号时，在生成命令中同时传入 `--node` 与 `--typescript`，分别指向 Node.js 可执行文件和已安装的 `typescript.js`。

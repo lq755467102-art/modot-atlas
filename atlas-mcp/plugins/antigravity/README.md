@@ -1,33 +1,23 @@
-# Atlas 图谱（Antigravity 插件）
+# 在本机 Antigravity 安装 Atlas
 
-在 Antigravity 打开项目会话后，可以请 Agent 打开当前会话的 Atlas 图谱。使用项目原目录或独立工作树时，Atlas 会按宿主给出的检出目录读取代码；打开后可浏览模块与文件调用关系、源码、Git 变更与 `master` 差异，也可以请 Agent 调用 `atlas_annotate` 为模块或文件补充简短说明（源码变动时会自动标为待更新）。
-
-在 Atlas 点「共享项目」可直接预览其他本机宿主已保存的图谱和白话，点「复制路径」取到实际检出目录。平时省略 `--cache` 即与其他宿主共用默认目录。Windows 默认值是 `%LOCALAPPDATA%/Modot-Atlas/shared-cache`。
-
-## 生成本地插件包
-
-在 Atlas 源码根目录运行，把示例里的 Python、Git 和安装目录换成本机实际路径。输出目录需要是一个新目录，缓存放在项目检出目录之外。
+在 Modot Atlas 源码仓库根目录打开 PowerShell（母项目 [Modot 仓库](https://github.com/lq755467102-art/my-agent) 也提供同源安装流程）。安装需要支持 MCP Apps 的 Antigravity 桌面端，以及 Python、Git 和 Antigravity CLI（`agy.exe`）。下面使用能从 `PATH` 找到的程序；程序没有加入 `PATH` 时，把对应变量换成实际可执行文件的绝对路径。
 
 ```powershell
-& 'C:/tools/python/python.exe' atlas-mcp/plugins/antigravity/stage.py `
-  --source . `
-  --python 'C:/tools/python/python.exe' `
-  --git 'C:/tools/git/cmd/git.exe' `
-  --out 'C:/atlas-local/modot-atlas-graph' `
-  --max-files 500 --max-file-bytes 1048576
+$AtlasSource = (Resolve-Path .).Path
+$Python = (Get-Command python.exe -CommandType Application | Select-Object -First 1).Source
+$Git = (Get-Command git.exe -CommandType Application | Select-Object -First 1).Source
+$Agy = (Get-Command agy.exe -CommandType Application | Select-Object -First 1).Source
+$Plugin = Join-Path $env:LOCALAPPDATA ('atlas-antigravity-' + [guid]::NewGuid().ToString('N'))
+
+& $Python atlas-mcp/plugins/antigravity/stage.py --source $AtlasSource --python $Python `
+  --git $Git --agy $Agy --out $Plugin --max-files 50000 --max-file-bytes 4194304
+& $Agy plugin validate --strict $Plugin
+& $Agy plugin install $Plugin
+& $Agy plugin enable modot-atlas-graph
 ```
 
-Git 已在 `PATH` 上时可省略 `--git`。需要 TypeScript 解析时同时传入 `--node` 与 `--typescript`。
+打开左侧插件中的「Atlas 图谱」即可选择未归档的聊天和工作树。也可以在项目聊天中请 Agent 打开当前检出的图谱，随包 Hook 会向 Atlas 提供检出目录。升级后到 Antigravity 的 Customizations → Installed 确认插件和随包 Hook 已启用，并重新打开 Atlas。
 
-```powershell
-agy plugin validate --strict 'C:/atlas-local/modot-atlas-graph'
-agy plugin install 'C:/atlas-local/modot-atlas-graph'
-```
+点「共享项目」可预览其他宿主已保存的图谱与白话，并复制实际检出目录。默认缓存与其他宿主一致（Windows 默认 `%LOCALAPPDATA%\Modot-Atlas\shared-cache`）。在同一台电脑上自定义缓存时，请让各插件的 `--cache` 指向同一个目录。
 
-在 Antigravity 的 Customizations → Installed 中确认 Atlas 和随包 Hook 已启用。
-
-## 在聊天与侧栏中使用
-
-- 在项目会话里发送「打开当前检出的 Atlas 图谱」，由随包 Hook 将当前工作树传给 Atlas。
-- 配置 `--agy <Antigravity CLI 路径>` 后，左侧「Atlas 图谱」可列出本机未归档会话与工作树并直接切换；若宿主仅提供非 Git 的文件夹工作区，可在打包时通过 `--workspace-repository <项目目录> <代码检出目录>` 指定候选检出。
-- 移动本机 Python、Git 或缓存目录后，按新路径重新运行 `stage.py` 并重新安装插件。
+文件夹工作区无法自动关联 Git 检出时，可以在生成命令中添加 `--workspace-repository <工作区目录> <检出目录>`。需要 JavaScript 或 TypeScript 符号时，同时传入 `--node` 与 `--typescript`，分别指向 Node.js 可执行文件和已安装的 `typescript.js`。

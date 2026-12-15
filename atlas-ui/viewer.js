@@ -346,6 +346,10 @@ function renderDiffLines(doc, text) {
 
 function renderSourceLines(doc, payload) {
   const pre = h(doc, "pre", { class: "av-code-box" });
+  if (typeof payload?.historical === "boolean") {
+    pre.dataset.atlasPreviewSourceView = "";
+    pre.dataset.atlasPreviewSourceKind = payload.historical ? "historical" : "live";
+  }
   const start = Number.isFinite(payload?.startLine) ? payload.startLine : 1;
   const lines = String(payload?.text || "").split(/\r?\n/);
   for (let i = 0; i < lines.length; i++) {
@@ -353,6 +357,12 @@ function renderSourceLines(doc, payload) {
     pre.append(h(doc, "span", { class: "av-diff-line", text: `${ln}  ${lines[i]}` }));
   }
   return pre;
+}
+
+function retainedScopeTitle(scope, locale) {
+  if (locale === "en" && scope.id === "task") return "Task so far";
+  if (locale === "en" && scope.runId) return `Run ${scope.runId}`;
+  return scope.label;
 }
 
 function scopeDisplayTitle(payload, locale = "zh") {
@@ -375,6 +385,11 @@ function scopeDisplayTitle(payload, locale = "zh") {
       ? (en ? `Working Tree (HEAD → Now · ${cnt})` : `工作区改动 (HEAD → 当前 · ${cnt})`)
       : (en ? "Working Tree (Clean)" : "工作区总览 (无未提交改动)");
   }
+  if (scope.startsWith("repo:")) {
+    const row = tl?.repositoryTurns?.find(t => t.scopeId === scope);
+    return row ? "#" + row.seq + " · " + row.checkout + " · " + row.title
+      : payload?.overview?.turn?.title || (en ? "Saved turn" : "封存轮次");
+  }
   if (scope.startsWith("turn:") && tl?.batches) {
     const id = scope.slice(5);
     for (const batch of tl.batches) {
@@ -387,6 +402,8 @@ function scopeDisplayTitle(payload, locale = "zh") {
     const batch = tl.batches.find(b => b.id === id);
     if (batch) return en ? `Batch · ${batch.title} (${batch.turnCount} turns)` : `批次 · ${batch.title} (${batch.turnCount} 轮)`;
   }
+  const retained = tl?.retainedScopes?.find(item => item.id === scope);
+  if (retained) return retainedScopeTitle(retained, locale);
   return payload?.overview?.turn?.title || scope;
 }
 
@@ -631,19 +648,25 @@ export function mountAtlasViewer(options) {
   const {
     root,
     css,
+    theme,
     locale,
     loadSymbols,
     loadFileSymbols,
     searchGraph,
     loadSource,
+    onOpenExternalSource,
     loadDiff,
     loadSymbolDiff,
     onSelectScope,
+    onSelectFile,
     onPinBaseline,
     onRefresh,
+    onAnnotate,
     onToggleDisplayMode,
     onDispatchAgent,
     onLocaleChange,
+    hideBrand,
+    onLayoutChange,
   } = options || {};
   if (!root) throw new Error("mountAtlasViewer requires a root element or ShadowRoot.");
 
@@ -651,8 +674,13 @@ export function mountAtlasViewer(options) {
   if (!doc) throw new Error("Document unavailable.");
 
   let currentLocale = normalizeAtlasLocale(locale || doc.defaultView?.navigator?.language || "zh");
-  let userPinnedLocale = Boolean(locale);
+  let userPinnedLocale = false;
   const bi = (zh, en) => (currentLocale === "en" ? en : zh);
+  function relationLabel(rel, compact = false) {
+    if (!rel?.label) return "";
+    const text = rel.labelStale ? bi("待更新", "Stale") + " · " + rel.label : rel.label;
+    return compact && text.length > 16 ? text.slice(0, 15) + "…" : text;
+  }
   const langTargetPhrase = () => (currentLocale === "en" ? "in English" : "in my conversation language");
 
   clearNode(root);
@@ -664,6 +692,7 @@ export function mountAtlasViewer(options) {
 
   // ---------------- State ----------------
   let payload = null;
+  let activeScope = "";
   let progressState = null;
   let symbolsData = null;
   let symbolsPromise = null;
@@ -671,7 +700,6 @@ export function mountAtlasViewer(options) {
   let symbolsById = new Map();
   let destroyed = false;
   let activeAbort = null;
-  let rafId = 0;
 
   const sourceCache = new Map();
   const diffCache = new Map();
@@ -681,8 +709,10 @@ export function mountAtlasViewer(options) {
   const serverSearchCache = new Map();
   let searchTimer = 0;
 
-  // Persistent Pan/Zoom camera per viewKey (so clicking cards NEVER jerks camera!)
-  const boardCam = { x: 0, y: 0, scale: 1, key: "" };
+  // A revision identifies a fetch. The user's viewpoint belongs to the board
+  // and its object within the selected checkout, even after a fresh fetch.
+  const cameras = new Map();
+  let activeBoardKey = "";
   const hostCaps = { canDispatchAgent: false, canDispatchBackground: false };
 
   const state = {
@@ -710,6 +740,7 @@ export function mountAtlasViewer(options) {
     codeTab: "symbolDiff", // "symbolDiff" | "diff" | "source"
     // Popovers:
     scopeOpen: false,
+    repoOpen: false,
     searchOpen: false,
     aiMenuOpen: false,
     searchQuery: "",
@@ -717,10 +748,13 @@ export function mountAtlasViewer(options) {
   };
 
   // ---------------- Shell DOM ----------------
-  let currentTheme = "dark";
+  let currentTheme = theme === "light" ? "light" : "dark";
   let userPinnedTheme = false;
-  const shell = h(doc, "div", { class: "av-shell", dataset: { theme: currentTheme, locale: currentLocale } });
-  if (doc.documentElement?.dataset) {
+  const shell = h(doc, "div", {
+    class: "av-shell",
+    dataset: { theme: currentTheme, locale: currentLocale, ...(hideBrand ? { hideBrand: "1" } : {}) },
+  });
+  if (!root.host && doc.documentElement?.dataset) {
     doc.documentElement.dataset.atlasTheme = currentTheme;
     doc.documentElement.dataset.atlasLocale = currentLocale;
   }
@@ -752,6 +786,7 @@ export function mountAtlasViewer(options) {
     dataset: { atlasScopeBtn: "1" },
     onClick: ev => {
       ev.stopPropagation();
+      state.repoOpen = false;
       state.scopeOpen = !state.scopeOpen;
       state.searchOpen = false;
       renderPopovers();
@@ -759,6 +794,18 @@ export function mountAtlasViewer(options) {
   }, scopeDot, scopeText, h(doc, "span", { text: "▾" }));
   const scopePopover = h(doc, "div", { class: "av-scope-popover", dataset: { atlasScopePopover: "1" } });
   const scopeWrap = h(doc, "div", { class: "av-scope-wrap" }, scopeBtn, scopePopover);
+  const repoPanel = h(doc, "section", { class: "av-repo-panel", role: "dialog",
+    dataset: { atlasRepoList: 1 } });
+  const repoBtn = h(doc, "button", { type: "button", class: "av-chip-btn av-repo-btn",
+    dataset: { atlasRepoTimeline: 1 }, onClick: ev => {
+      ev.stopPropagation();
+      state.repoOpen = !state.repoOpen;
+      state.scopeOpen = state.searchOpen = false;
+      renderPopovers();
+    } });
+  const repoBack = h(doc, "button", { type: "button", class: "av-chip-btn av-repo-back",
+    dataset: { atlasRepoReturn: 1 }, onClick: () => openRecordedScope("working") });
+  repoBtn.style.display = repoBack.style.display = "none";
 
   const searchInput = h(doc, "input", {
     type: "search",
@@ -793,7 +840,7 @@ export function mountAtlasViewer(options) {
   const themeBtn = h(doc, "button", {
     type: "button",
     class: "av-icon-btn",
-    text: "☀",
+    text: currentTheme === "light" ? "☾" : "☀",
     title: bi("切换浅色/深色主题", "Toggle Light/Dark theme"),
     "aria-label": bi("切换浅色或深色主题", "Toggle Light or Dark theme"),
     dataset: { atlasThemeToggle: "1" },
@@ -814,7 +861,7 @@ export function mountAtlasViewer(options) {
     doc, "header", { class: "av-header" },
     h(doc, "div", { class: "av-brand" }, h(doc, "span", { class: "av-mark", text: "A" }), titleEl),
     h(doc, "div", { class: "av-mode-tabs" }, modeFlowBtn, modeArchBtn),
-    scopeWrap,
+    scopeWrap, repoBtn, repoBack, repoPanel,
     h(doc, "div", { class: "av-spacer" }),
     searchWrap,
     refreshBtn,
@@ -839,6 +886,136 @@ export function mountAtlasViewer(options) {
   const stage = h(doc, "main", { class: "av-stage" });
   const inspector = h(doc, "aside", { class: "av-inspector", dataset: { atlasInspector: "1" } });
   const body = h(doc, "div", { class: "av-body" }, stage, inspector);
+
+  // ---------------- 可拖拽 / 可切换停靠方向的详情面板布局状态 ----------------
+  const LAYOUT_STORAGE_KEY = "modot_atlas_inspector_layout_v1";
+  const layoutState = {
+    pinnedDock: null, // null（按窗口宽度自动切换） | "right" | "bottom" | "float"
+    rightWidth: 390,
+    bottomHeight: 280,
+  };
+  try {
+    const rawLayout = doc.defaultView?.localStorage?.getItem(LAYOUT_STORAGE_KEY);
+    if (rawLayout) {
+      const parsed = JSON.parse(rawLayout);
+      if (parsed && typeof parsed === "object") {
+        if (parsed.pinnedDock === "right" || parsed.pinnedDock === "bottom" || parsed.pinnedDock === "float") {
+          layoutState.pinnedDock = parsed.pinnedDock;
+        }
+        if (typeof parsed.rightWidth === "number" && Number.isFinite(parsed.rightWidth)) {
+          layoutState.rightWidth = Math.round(clamp(parsed.rightWidth, 260, 860));
+        }
+        if (typeof parsed.bottomHeight === "number" && Number.isFinite(parsed.bottomHeight)) {
+          layoutState.bottomHeight = Math.round(clamp(parsed.bottomHeight, 170, 640));
+        }
+      }
+    }
+  } catch { /* ignore storage errors in restricted hosts */ }
+
+  function saveLayoutState() {
+    try {
+      doc.defaultView?.localStorage?.setItem(LAYOUT_STORAGE_KEY, JSON.stringify(layoutState));
+    } catch { /* ignore */ }
+  }
+
+  function effectiveDock() {
+    if (layoutState.pinnedDock) return layoutState.pinnedDock;
+    const width = body.clientWidth || shell.clientWidth || 1200;
+    if (width < 640) return "float";
+    if (width < 980) return "bottom";
+    return "right";
+  }
+
+  let lastNotifiedLayout = "";
+  function syncInspectorLayout() {
+    const dock = effectiveDock();
+    const open = inspector.classList.contains("is-open");
+    body.dataset.inspectorDock = dock;
+    inspector.dataset.dock = dock;
+    const bodyW = body.clientWidth || shell.clientWidth || 1200;
+    const bodyH = body.clientHeight || shell.clientHeight || 720;
+    const clampedW = Math.round(clamp(layoutState.rightWidth, 260, Math.max(280, Math.floor(bodyW * 0.68))));
+    const clampedH = Math.round(clamp(layoutState.bottomHeight, 170, Math.max(180, Math.floor(bodyH * 0.68))));
+    if (inspector.style?.setProperty) {
+      inspector.style.setProperty("--av-ins-width", `${clampedW}px`);
+      inspector.style.setProperty("--av-ins-height", `${clampedH}px`);
+    } else if (inspector.style) {
+      inspector.style["--av-ins-width"] = `${clampedW}px`;
+      inspector.style["--av-ins-height"] = `${clampedH}px`;
+    }
+    if (typeof onLayoutChange === "function") {
+      const width = open && dock === "right" ? clampedW : 0;
+      const height = open && dock === "bottom" ? clampedH : 0;
+      const sig = `${open}:${dock}:${width}:${height}`;
+      if (sig !== lastNotifiedLayout) {
+        lastNotifiedLayout = sig;
+        onLayoutChange({ inspectorOpen: open, dock, width, height });
+      }
+    }
+  }
+
+  let dragResizeCleanup = null;
+  function createInspectorResizer() {
+    const handle = h(doc, "div", {
+      class: "av-ins-resizer",
+      title: bi("拖拽调整详情面板尺寸，双击恢复默认", "Drag to resize inspector, double-click to reset"),
+      dataset: { atlasInspectorResizer: "1" },
+    });
+    handle.addEventListener("dblclick", ev => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (effectiveDock() === "bottom") layoutState.bottomHeight = 280;
+      else layoutState.rightWidth = 390;
+      saveLayoutState();
+      syncInspectorLayout();
+    });
+    handle.addEventListener("pointerdown", ev => {
+      if (ev.button !== 0) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      const dock = effectiveDock();
+      const startX = ev.clientX;
+      const startY = ev.clientY;
+      const startW = inspector.getBoundingClientRect?.().width || layoutState.rightWidth;
+      const startH = inspector.getBoundingClientRect?.().height || layoutState.bottomHeight;
+      handle.classList.add("is-dragging");
+      const onMove = moveEv => {
+        const bodyW = body.clientWidth || shell.clientWidth || 1200;
+        const bodyH = body.clientHeight || shell.clientHeight || 720;
+        if (dock === "bottom") {
+          const nextH = clamp(startH + (startY - moveEv.clientY), 170, Math.max(180, Math.floor(bodyH * 0.68)));
+          layoutState.bottomHeight = Math.round(nextH);
+        } else {
+          const nextW = clamp(startW + (startX - moveEv.clientX), 260, Math.max(280, Math.floor(bodyW * 0.68)));
+          layoutState.rightWidth = Math.round(nextW);
+        }
+        syncInspectorLayout();
+      };
+      const stop = () => {
+        handle.classList.remove("is-dragging");
+        doc.removeEventListener("pointermove", onMove);
+        doc.removeEventListener("pointerup", stop);
+        doc.removeEventListener("pointercancel", stop);
+        dragResizeCleanup = null;
+        saveLayoutState();
+      };
+      if (dragResizeCleanup) dragResizeCleanup();
+      dragResizeCleanup = stop;
+      doc.addEventListener("pointermove", onMove);
+      doc.addEventListener("pointerup", stop);
+      doc.addEventListener("pointercancel", stop);
+    });
+    return handle;
+  }
+
+  let bodyResizeObserver = null;
+  if (typeof ResizeObserver === "function") {
+    bodyResizeObserver = new ResizeObserver(() => {
+      if (!destroyed) syncInspectorLayout();
+    });
+    bodyResizeObserver.observe(body);
+  }
+  syncInspectorLayout();
 
   // Unified AI Annotate Dispatch / Copy Modal (supports 4D/3D/2D/1D dimension & single-node enrichment)
   const modalBackdrop = h(doc, "div", {
@@ -993,7 +1170,21 @@ export function mountAtlasViewer(options) {
     if (typeof promptArea.select === "function") promptArea.select();
   }
 
+  async function annotateNative(target) {
+    const fallback = bi("无法启动图谱标注", "Could not start annotation");
+    try {
+      const result = await onAnnotate(target);
+      if (!result.ok) setStatus(result.error || fallback, "error");
+    } catch (error) {
+      setStatus(error?.message || fallback, "error");
+    }
+  }
+
   async function triggerSingleAnnotate(spec) {
+    if (onAnnotate) {
+      await annotateNative(spec.target);
+      return;
+    }
     if (hostCaps.canDispatchAgent && onDispatchAgent) {
       const preferredTarget = hostCaps.canDispatchBackground ? "new" : "current";
       const ok = await dispatchToAgent(spec.prompt, preferredTarget, spec.title);
@@ -1217,6 +1408,7 @@ export function mountAtlasViewer(options) {
       const sig = activeAbort ? activeAbort.signal : undefined;
       const req = Promise.resolve(loadFileSymbols(path, sig))
         .then(slice => {
+          if (sig?.aborted || fileSymbolsPending.get(path) !== req) return;
           const clean = {
             nodes: slice?.nodes || [],
             internalEdges: slice?.internalEdges || [],
@@ -1232,8 +1424,7 @@ export function mountAtlasViewer(options) {
           return clean;
         })
         .catch(() => {
-          fileSymbolsPending.delete(path);
-          return { nodes: [], internalEdges: [], externalEdges: [] };
+          if (fileSymbolsPending.get(path) === req) fileSymbolsPending.delete(path);
         });
       fileSymbolsPending.set(path, req);
     }
@@ -1284,6 +1475,7 @@ export function mountAtlasViewer(options) {
     state.moduleId = coord.moduleId;
     state.submoduleId = coord.submoduleId;
     state.filePath = coord.filePath;
+    if (coord.filePath && !repositoryScope()) onSelectFile?.(coord.filePath);
     state.selected = null;
     state.tbExpanded.clear();
     state.tbPreviewSym = null;
@@ -1323,8 +1515,8 @@ export function mountAtlasViewer(options) {
     const sid = f?.submoduleId || null;
     state.mode = "arch";
     pushArchNav({ level: "1d", moduleId: mid, submoduleId: sid, filePath: path });
-    void ensureFileSymbols(path).then(() => {
-      if (destroyed || state.filePath !== path) return;
+    void ensureFileSymbols(path).then(slice => {
+      if (!slice || destroyed || state.filePath !== path) return;
       if (selectSymbolId && symbolsById.has(selectSymbolId)) {
         select1DSymbol(symbolsById.get(selectSymbolId));
       } else {
@@ -1352,12 +1544,14 @@ export function mountAtlasViewer(options) {
 
   function switchMode(nextMode) {
     if (state.mode === nextMode) return;
+    if (nextMode === "arch" && state.mode === "flow" && ov()?.changeMap?.available) mapView.returnToMap = true;
     state.mode = nextMode;
     state.selected = null;
     renderAll();
   }
 
   function openFlowForModule(moduleId) {
+    mapView = newMapView();
     state.flowModuleFilter = moduleId || "";
     state.selectedFlowIdx = 0;
     state.selectedStepIdx = 0;
@@ -1368,10 +1562,119 @@ export function mountAtlasViewer(options) {
 
   // ---------------- Popovers (Timeline Scope & Search) ----------------
   function renderPopovers() {
+    repoPanel.classList.toggle("is-open", state.repoOpen);
+    repoBtn.setAttribute("aria-expanded", String(state.repoOpen));
+    if (state.repoOpen) renderRepositoryTimeline();
+    else clearNode(repoPanel);
     scopePopover.classList.toggle("is-open", state.scopeOpen);
     searchPopover.classList.toggle("is-open", state.searchOpen);
     if (state.scopeOpen) renderScopeMenu();
     if (state.searchOpen) renderSearchPopover();
+  }
+
+  // The ledger records the time the turn was saved, not when editing began.
+  function recordStamp(entry) {
+    const format = value => {
+      if (!value) return "";
+      const d = new Date(value);
+      if (!Number.isFinite(d.getTime())) return "";
+      const two = n => String(n).padStart(2, "0");
+      return d.getFullYear() + "-" + two(d.getMonth() + 1) + "-" + two(d.getDate()) + " "
+        + two(d.getHours()) + ":" + two(d.getMinutes()) + ":" + two(d.getSeconds());
+    };
+    const start = format(entry?.firstAt);
+    const end = format(entry?.createdAt || entry?.latestAt);
+    if (!end) return "";
+    if (!start || start === end) return end;
+    return start + " – " + (start.slice(0, 10) === end.slice(0, 10) ? end.slice(11) : end);
+  }
+
+  function repositoryScope() {
+    return activeScope.startsWith("repo:");
+  }
+
+  // A repository turn is a view of another recorded checkout. Selecting it
+  // changes the view only; the host still owns the original working tree.
+  function openRecordedScope(scopeId) {
+    state.repoOpen = false;
+    state.scopeOpen = false;
+    renderPopovers();
+    if (scopeId !== payload?.activeScope) void onSelectScope?.(scopeId);
+  }
+
+  function renderRepositoryTimeline() {
+    clearNode(repoPanel);
+    const entries = payload.timeline.repositoryTurns;
+    const current = payload.activeScope || payload.timeline.activeScope;
+    const search = h(doc, "input", { type: "search", class: "av-search-input",
+      placeholder: bi("搜时间、任务或工作树", "Find time, task or worktree"),
+      "aria-label": bi("筛选轮次", "Filter turns"), dataset: { atlasRepoSearch: 1 } });
+    const date = h(doc, "input", { type: "date", class: "av-search-input",
+      "aria-label": bi("选择日期", "Filter by date"), dataset: { atlasRepoDate: 1 } });
+    const items = h(doc, "div", { class: "av-repo-items", dataset: { atlasScroll: 1 } });
+    const count = h(doc, "span", { class: "av-repo-count" });
+    const reset = mapButton(bi("清除", "Clear"), () => {
+      search.value = date.value = "";
+      list();
+    }, { atlasRepoClear: 1 });
+
+    function list() {
+      clearNode(items);
+      const query = search.value.trim().toLowerCase();
+      reset.disabled = !date.value && !query;
+      let day = "", shown = 0;
+      for (const entry of entries) {
+        const stamp = recordStamp(entry);
+        const calendar = stamp.slice(0, 10);
+        if (date.value && calendar !== date.value) continue;
+        const origin = entry.current ? bi("当前", "Current") : entry.label;
+        const source = [entry.checkout, origin !== entry.checkout && origin].filter(Boolean).join(" · ");
+        if (query && ![stamp, "#" + entry.seq, entry.title, source].join(" ").toLowerCase().includes(query)) continue;
+        const section = calendar || bi("时间未记录", "Time unavailable");
+        if (day !== section) {
+          day = section;
+          items.append(h(doc, "div", { class: "av-repo-day", text: day }));
+        }
+        const active = entry.scopeId === current;
+        const files = bi(entry.changedCount + " 文件", entry.changedCount + " files");
+        items.append(h(doc, "button", {
+          type: "button", class: "av-repo-row" + (active ? " is-active" : ""),
+          title: entry.title + "\n" + source, "aria-current": String(active),
+          dataset: { atlasRepoTurn: entry.id, atlasScopeOption: entry.scopeId },
+          onClick: () => openRecordedScope(entry.scopeId),
+        },
+          h(doc, "time", { text: stamp.slice(11) || "—", title: stamp }),
+          h(doc, "span", { class: "av-repo-event" },
+            h(doc, "strong", { text: entry.title }),
+            h(doc, "span", { class: "av-repo-source", text: "#" + entry.seq + " · " + source })),
+          h(doc, "span", { class: "av-repo-files", text: files }),
+        ));
+        shown++;
+      }
+      count.textContent = bi(shown + " 轮 · 按本机保存时间", shown + " turns · Saved at (local time)");
+      if (!shown) items.append(h(doc, "p", { class: "av-repo-empty",
+        text: bi("没找到匹配的轮次，换个日期或清除筛选。", "No matching turns. Try another date or clear filters.") }));
+      items.scrollTop = 0;
+    }
+
+    search.addEventListener("input", list);
+    date.addEventListener("input", list);
+    date.addEventListener("change", list);
+    repoPanel.append(
+      h(doc, "div", { class: "av-repo-title" },
+        h(doc, "strong", { text: bi("仓库时间轴", "Repository timeline") }), count,
+        mapButton("×", () => { state.repoOpen = false; renderPopovers(); repoBtn.focus?.(); }, {},
+          { "aria-label": bi("关闭时间轴", "Close timeline") })),
+      h(doc, "div", { class: "av-repo-filters" }, search, date, reset), items);
+    list();
+  }
+
+  function activeStamp() {
+    const id = payload?.activeScope || payload?.timeline?.activeScope;
+    const batches = payload?.timeline?.batches || [];
+    const entry = id?.startsWith("turn:") ? batches.flatMap(b => b.turns).find(t => "turn:" + t.id === id)
+      : id?.startsWith("topic:") ? batches.find(b => "topic:" + b.id === id) : null;
+    return recordStamp(ov()?.turn) || recordStamp(entry || payload?.timeline?.repositoryTurns?.find(t => t.scopeId === id));
   }
 
   function renderScopeMenu() {
@@ -1380,7 +1683,7 @@ export function mountAtlasViewer(options) {
     const active = payload.activeScope || payload.timeline?.activeScope || "working";
     const tl = payload.timeline;
 
-    const addOption = (scopeId, title, { kind, scale, sub, indent = false } = {}) => {
+    const addOption = (scopeId, title, { kind, scale, sub, record, indent = false } = {}) => {
       const top = h(doc, "div", { class: "av-scope-item-top" });
       if (kind && localizeKind(kind, currentLocale)) {
         top.append(h(doc, "span", { class: `av-pill av-kind-${kind}`, text: localizeKind(kind, currentLocale) }));
@@ -1399,11 +1702,14 @@ export function mountAtlasViewer(options) {
           if (onSelectScope && scopeId !== active) void onSelectScope(scopeId);
         },
       }, top);
-      if (sub) btn.append(h(doc, "div", { class: "av-scope-item-sub", text: sub }));
+      const stamp = recordStamp(record);
+      if (sub || stamp) btn.append(h(doc, "div", { class: "av-scope-item-sub" },
+        stamp && h(doc, "span", { class: "av-record-time", text: stamp, title: bi("本地记录时间", "Recorded · local time") }),
+        sub || ""));
       scopePopover.append(btn);
     };
 
-    if (onPinBaseline) {
+    if (onPinBaseline && !repositoryScope()) {
       scopePopover.append(h(doc, "button", {
         type: "button",
         class: "av-scope-pin-btn",
@@ -1444,6 +1750,7 @@ export function mountAtlasViewer(options) {
       for (const batch of tl.batches) {
         if (batch.turnCount > 1) {
           addOption(`topic:${batch.id}`, bi(`批次 · ${batch.title}`, `Batch · ${batch.title}`), {
+            record: batch,
             kind: batch.latestKind,
             scale: batch.scale,
             sub: bi(`合并 ${batch.turnCount} 轮 · 共 ${batch.changedCount} 文件变动`, `${batch.turnCount} turns · ${batch.changedCount} files changed`),
@@ -1451,6 +1758,7 @@ export function mountAtlasViewer(options) {
         }
         for (const turn of batch.turns) {
           addOption(`turn:${turn.id}`, `#${turn.seq} ${turn.title}`, {
+            record: turn,
             kind: turn.kind,
             scale: turn.scale,
             sub: bi(`${turn.changedCount} 文件变动`, `${turn.changedCount} file${turn.changedCount === 1 ? "" : "s"} changed`),
@@ -1458,6 +1766,14 @@ export function mountAtlasViewer(options) {
           });
         }
       }
+    }
+
+    if (tl?.retainedScopes?.length) {
+      scopePopover.append(h(doc, "div", {
+        class: "av-scope-sec",
+        text: bi("保留运行", "Retained runs"),
+      }));
+      for (const scope of tl.retainedScopes) addOption(scope.id, retainedScopeTitle(scope, currentLocale));
     }
 
     scopePopover.append(h(doc, "div", { class: "av-scope-sec", text: bi("Git 对照基准", "Git Reference") }));
@@ -1622,6 +1938,9 @@ export function mountAtlasViewer(options) {
 
   // ---------------- Spatial Board Viewport Factory (Pan + Zoom + Instant Hover Glow) ----------------
   function createSpatialBoard(boardW, boardH, viewKey, { onBackgroundClick, hintText = "" } = {}) {
+    const previous = cameras.get(viewKey);
+    const boardCam = previous ?? { x: 0, y: 0, scale: 1 };
+    activeBoardKey = viewKey;
     const viewport = h(doc, "div", {
       class: "av-board-viewport",
       dataset: { atlasBoard: "1" },
@@ -1641,6 +1960,7 @@ export function mountAtlasViewer(options) {
       ["arr-lit", "var(--accent)"],
       ["arr-proto", "var(--violet)"],
       ["arr-add", "var(--green)"],
+      ["arr-drop", "var(--red)"],
       ["arr-mod", "var(--amber)"],
       ["arr-hub", "var(--wire-hub)"],
     ];
@@ -1672,7 +1992,11 @@ export function mountAtlasViewer(options) {
 
     const zoomReadout = h(doc, "span", { class: "av-hud-btn", text: "100%" });
     const budgetHintEl = h(doc, "span", { class: "av-hud-budget", style: "display:none;" });
-    let animTimer = 0;
+    let animTimer = 0, fitFrame = 0;
+    const cancelFit = () => {
+      if (fitFrame) cancelAnimationFrame(fitFrame);
+      fitFrame = 0;
+    };
     const stopAnim = () => {
       if (animTimer) { clearTimeout(animTimer); animTimer = 0; }
       world.classList.remove("is-animating");
@@ -1693,6 +2017,7 @@ export function mountAtlasViewer(options) {
     };
 
     const fit = (allowWideFit = false) => {
+      cancelFit();
       stopAnim();
       const vw = viewport.clientWidth || 960;
       const vh = viewport.clientHeight || 580;
@@ -1702,11 +2027,12 @@ export function mountAtlasViewer(options) {
       boardCam.scale = scale;
       boardCam.x = Math.max(20, (vw - boardW * scale) / 2);
       boardCam.y = Math.max(20, (vh - boardH * scale) / 2);
-      boardCam.key = viewKey;
+      cameras.set(viewKey, boardCam);
       applyCam();
     };
 
     const zoomAt = (factor, cx, cy) => {
+      cancelFit();
       stopAnim();
       const prev = boardCam.scale;
       const next = clamp(prev * factor, 0.3, 2.2);
@@ -1722,13 +2048,14 @@ export function mountAtlasViewer(options) {
       zoomAt(factor, vw / 2, vh / 2);
     };
 
-    if (boardCam.key !== viewKey) {
+    if (!previous) {
       fit();
       if (typeof requestAnimationFrame === "function") {
-        if (rafId && typeof cancelAnimationFrame === "function") cancelAnimationFrame(rafId);
-        rafId = requestAnimationFrame(() => {
-          rafId = 0;
-          if (!destroyed && boardCam.key === viewKey && viewport.clientWidth > 0) {
+        // The board is not attached yet. Refit once it can be measured, unless
+        // a gesture or a different board has already taken over.
+        fitFrame = requestAnimationFrame(() => {
+          fitFrame = 0;
+          if (!destroyed && viewport.clientWidth > 0) {
             fit();
             if (inspector.classList.contains("is-open") && state.selected && activeBoardSyncInspector) {
               activeBoardSyncInspector(false, true, state.selected);
@@ -1750,6 +2077,7 @@ export function mountAtlasViewer(options) {
         return;
       }
       stopAnim();
+      cancelFit();
       dragging = true;
       moved = false;
       startX = ev.clientX;
@@ -1781,6 +2109,10 @@ export function mountAtlasViewer(options) {
       window.addEventListener("mouseup", onUp);
       // Cleanup when stage is cleared on next render
       viewport._cleanupPan = () => {
+        if (fitFrame) {
+          cameras.delete(viewKey);
+          cancelFit();
+        }
         stopAnim();
         window.removeEventListener("mousemove", onMove);
         window.removeEventListener("mouseup", onUp);
@@ -1790,6 +2122,7 @@ export function mountAtlasViewer(options) {
     }
 
     viewport.addEventListener("wheel", ev => {
+      if (ev.target?.closest?.(".av-dock-drawer,[data-atlas-scroll]")) return;
       if (typeof ev.preventDefault === "function") ev.preventDefault();
       const dy = ev.deltaY || 0;
       if (!dy) return;
@@ -2070,8 +2403,9 @@ export function mountAtlasViewer(options) {
   let activeBoardResetHighlight = null;
   let activeBoardSyncInspector = null;
   let activeAiMenuEl = null;
-  let lastInspectorPannedKey = "";
+  let lastInspectorPan = null;
   function clearStage() {
+    hideRisks();
     if (activeBoardCleanup) { activeBoardCleanup(); activeBoardCleanup = null; }
     activeBoardResetHighlight = null;
     activeBoardSyncInspector = null;
@@ -2081,6 +2415,512 @@ export function mountAtlasViewer(options) {
   }
 
   // ---------------- VIEW 1: Adaptive Change Flow Review (Left-to-Right Flow Ribbon) ----------------
+  function visibleFlows(data) {
+    const flows = data.changeFlows || [];
+    return state.flowModuleFilter
+      ? flows.filter(flow => flow.steps.some(step => step.moduleId === state.flowModuleFilter))
+      : flows;
+  }
+
+  function flowSelection(flow, stepIdx) {
+    return { kind: "step", id: `${flow.id}:${stepIdx}`, data: { flow, step: flow.steps[stepIdx], stepIdx } };
+  }
+
+  // A focus keeps the exact file and symbol as the user moves up to a larger unit.
+  // The same function can then be recovered without guessing from its display name.
+  function newMapView() {
+    return { level: "4d", anchor: null, local: null, peerPage: 0, page: 0, reading: false, returnToMap: false };
+  }
+  let mapView = newMapView();
+  const levels = () => [["4d", bi("功能", "Features")], ["3d", bi("模块", "Modules")],
+    ["2d", bi("文件", "Files")], ["1d", bi("函数", "Functions")]];
+  const isChanged = obj => !!obj?.change && obj.change !== "unchanged";
+  const rowCount = rows => rows.reduce((n, row) => n + (row.count || 1), 0);
+  const relationKind = kind => {
+    if (kind === "call") return bi("调用", "call");
+    if (kind === "jsx") return bi("组件", "JSX");
+    if (kind === "import") return bi("引用", "import");
+    if (kind === "export") return bi("导出", "export");
+    if (kind === "route") return bi("路由", "route");
+    if (kind === "tool") return bi("工具", "tool");
+    if (kind === "indirect") return bi("间接", "indirect");
+    if (kind === "ai") return bi("模型推断", "inferred");
+    return kind;
+  };
+  const symbolTitle = node => node.kind === "module" ? bi("文件顶层", "Top level") : node.name;
+  const relationSummary = rows => {
+    const kinds = new Map();
+    for (const r of rows) {
+      if (!kinds.has(r.kind)) kinds.set(r.kind, { added: 0, removed: 0, current: 0 });
+      kinds.get(r.kind)[r.change || "current"] += r.count || 1;
+    }
+    return Array.from(kinds, ([kind, v]) => relationKind(kind) + " " +
+      [v.added && "+" + v.added, v.removed && "−" + v.removed, v.current].filter(Boolean).join(" ")).join(" · ");
+  };
+
+  // Roll up occurrence evidence by identity. Keep the raw direction, change and
+  // location on every link, including changes inside a single file or module.
+  function projectMap(data, level, local) {
+    const delta = data.changeMap;
+    const files = new Map([...data.files, ...delta.removedFiles].map(f => [f.path, f]));
+    const modules = new Map(data.modules.map(m => [m.id, m]));
+    const subs = new Map(data.submodules.map(m => [m.id, m]));
+    const syms = new Map(delta.nodes.map(s => [s.id, s]));
+    const idAt = (f, symbol) => {
+      if (level === "1d") return symbol;
+      if (level === "2d") return f.path;
+      if (level === "3d") return f.submoduleId || "direct:" + f.moduleId;
+      return f.moduleId;
+    };
+    const nodes = new Map();
+    const get = (path, sid) => {
+      const f = files.get(path);
+      if (!f) return null;
+      const id = idAt(f, sid);
+      if (!id) return null;
+      if (!nodes.has(id)) {
+        if (level !== "1d") sid = undefined;
+        const sym = sid && (syms.get(sid) || symbolsById.get(sid));
+        const mod = modules.get(f.moduleId);
+        const sub = subs.get(f.submoduleId);
+        const title = level === "1d" ? (sym ? symbolTitle(sym) : sid.split("#").pop())
+          : level === "2d" ? basename(path) : level === "3d"
+            ? sub?.name || (f.submoduleId ? f.submoduleId.split("::").pop() : (mod?.name || f.moduleId) + bi(" · 直属文件", " · Direct files"))
+            : mod?.name || f.moduleId;
+        const subTitle = level === "1d" ? basename(path) + (sym?.startLine ? " · L" + sym.startLine : "")
+          : level === "2d" ? (f.dir || path) : level === "3d" ? (mod?.name || f.moduleId) : mod?.scope || f.moduleId;
+        const layer = level === "4d" && data.layers.find(l => l.id === mod?.layerId);
+        nodes.set(id, { id, title, subTitle, layer, f, sym, sid, files: new Map(), links: [], internal: [],
+          change: "unchanged", level });
+      }
+      const target = nodes.get(id);
+      if (!target.files.has(path)) {
+        target.files.set(path, f);
+        const change = level === "1d" ? syms.get(sid)?.change : f.change;
+        if (change && change !== "unchanged") {
+          if (!isChanged(target) || target.change === change) target.change = change;
+          else target.change = "modified";
+          if (!isChanged(target.f)) target.f = f;
+        }
+      }
+      return target;
+    };
+    const connect = row => {
+      const a = get(row.sourcePath, row.source), b = get(row.targetPath, row.target);
+      if (!a || !b) return;
+      if (a === b) a.internal.push(row);
+      else {
+        a.links.push({ peer: b, row, incoming: false });
+        b.links.push({ peer: a, row, incoming: true });
+      }
+    };
+    if (level === "1d") {
+      for (const sym of delta.nodes) get(sym.path, sym.id);
+    } else {
+      for (const f of files.values()) if (isChanged(f)) get(f.path);
+    }
+    if (local) get(local.path, local.id);
+    if (!local) {
+      for (const row of delta.edges) connect(row);
+    } else if (level === "1d") {
+      const slice = getFileSymbolsSlice(local.path);
+      for (const row of [...(slice?.internalEdges || []), ...(slice?.externalEdges || [])]) {
+        if (row.change === "removed" || (row.source !== local.id && row.target !== local.id)) continue;
+        connect({ ...row, change: "current",
+          sourcePath: row.sourcePath || symbolsById.get(row.source)?.path,
+          targetPath: row.targetPath || symbolsById.get(row.target)?.path });
+      }
+    } else {
+      // Architecture counts cover existing relationships only. They never
+      // substitute for the before/after evidence in the change map.
+      for (const edge of data.fileEdges) {
+        const a = files.get(edge.from), b = files.get(edge.to);
+        if (!a || !b || (idAt(a) !== local.id && idAt(b) !== local.id)) continue;
+        for (const [kind, count] of [["call", edge.calls], ["import", edge.imports]]) {
+          if (count) connect({ sourcePath: a.path, targetPath: b.path, kind, count, change: "current" });
+        }
+      }
+    }
+    const byImpact = (a, b) => Number(isChanged(b)) - Number(isChanged(a))
+      || b.links.length - a.links.length || b.internal.length - a.internal.length || a.id.localeCompare(b.id);
+    const all = [...nodes.values()].sort(byImpact);
+    const anchor = mapView.anchor;
+    const ref = anchor && files.get(anchor.path);
+    const chosen = local ? nodes.get(local.id) : (ref && nodes.get(idAt(ref, anchor.sid)))
+      || all.find(n => n.files.has(anchor?.path))
+      || all.find(n => n.f.moduleId === state.flowModuleFilter) || all[0];
+    return { all, chosen, nodes, files };
+  }
+
+  function anchorOf(node) {
+    const old = mapView.anchor;
+    if (!node.sid && old && node.files.has(old.path)) return old;
+    return { path: node.f.path, sid: node.sid };
+  }
+  function focusChange(node, inspect = false) {
+    mapView.anchor = anchorOf(node);
+    mapView.peerPage = 0;
+    state.selected = inspect ? { kind: "delta", id: node.id, data: node } : null;
+    state.codeTab = node.change === "removed" ? "symbolDiff" : "source";
+    renderAll();
+  }
+  function returnToMapButton() {
+    return h(doc, "button", { type: "button", class: "av-chip-btn av-map-return",
+      text: bi("← 返回改动图", "← Back to changes"), dataset: { atlasReturnMap: 1 }, onClick: () => {
+        state.mode = "flow";
+        state.selected = null;
+        mapView.returnToMap = mapView.reading = false;
+        mapView.local = null;
+        renderAll();
+      } });
+  }
+  function changeLevel(next) {
+    if (next === mapView.level) return;
+    mapView.level = next;
+    mapView.peerPage = 0;
+    state.selected = null;
+    renderAll();
+  }
+  function mapButton(text, onClick, dataset, extra = {}) {
+    return h(doc, "button", { type: "button", class: "av-chip-btn", text, dataset, onClick, ...extra });
+  }
+  function locateNode(n) {
+    mapView.returnToMap = true;
+    state.mode = "arch";
+    state.onlyChanged = false;
+    const f = n.f;
+    if (n.level === "1d") {
+      drillIntoFile(f.path, n.sid);
+      return;
+    }
+    if (n.level === "4d" && ov().mode !== "2d") {
+      if (isTestModule(n.id)) state.expandedTrays.add("4d:tests");
+      pushArchNav({ level: "4d" });
+      state.selected = { kind: "module", id: n.id, data: findModule(n.id) };
+    } else if (n.level === "3d" && findSubmodule(n.id)) {
+      if (findSubmodule(n.id).isTest) state.expandedTrays.add("3d:" + f.moduleId + ":tests");
+      pushArchNav({ level: "3d", moduleId: f.moduleId });
+      state.selected = { kind: "submodule", id: n.id, data: findSubmodule(n.id) };
+    } else {
+      state.expandedTrays.add("2d:" + f.moduleId + ":" + (f.submoduleId || "all"));
+      pushArchNav({ level: "2d", moduleId: f.moduleId, submoduleId: f.submoduleId });
+      state.selected = { kind: "file", id: f.path, data: f };
+    }
+    renderAll();
+    stage.querySelector?.(".av-dock-row.is-selected")?.scrollIntoView?.({ block: "nearest" });
+  }
+
+  // Risks belong to the scope, never to the currently highlighted neighbor.
+  let riskSheet = null;
+  function hideRisks() {
+    if (riskSheet) riskSheet.parentNode?.removeChild(riskSheet);
+    riskSheet = null;
+  }
+  function riskButton(arch) {
+    const data = ov();
+    const rows = arch ? data.architectureRisks : data.changeMap?.available ? data.changeMap.risks : null;
+    const title = arch ? bi("全库风险", "Repository risks") : bi("本轮风险", "Change risks");
+    return mapButton(title + "  " + (rows ? rows.length : "—"), ev => {
+      ev.stopPropagation();
+      if (riskSheet) { hideRisks(); return; }
+      riskSheet = h(doc, "section", { class: "av-map-risks", role: "dialog", "aria-label": title,
+        dataset: { atlasScroll: 1 } },
+        h(doc, "div", { class: "av-map-risks-head" }, h(doc, "strong", { text: title }),
+          mapButton("×", hideRisks, {}, { "aria-label": bi("关闭", "Close") })));
+      const explain = !rows ? bi("这份图谱没有可核对的风险记录。", "Risk evidence is unavailable.")
+        : arch ? bi("当前仓库的边界和调用线索，含本轮之前就存在的情况。", "Current findings, including pre-existing ones.")
+        : bi("只列前后对比发现的新增问题和本轮涉及的检查点。", "New findings and checkpoints linked to this change.");
+      riskSheet.append(h(doc, "p", { text: explain }));
+      const groups = new Map();
+      for (const r of rows || []) {
+        if (!groups.has(r.kind)) groups.set(r.kind, []);
+        groups.get(r.kind).push(r);
+      }
+      for (const [kind, items] of groups) {
+        const labels = { orphan: bi("未找到库内调用方", "No static caller"), bypass: bi("调用方未同步修改", "Untouched callers"),
+          effect: bi("新增外部操作", "New side effects"), boundary: bi("边界依赖", "Boundary dependencies"),
+          ai_risk: bi("模型提示", "Model notes") };
+        const section = h(doc, "details", { open: items.length <= 5 },
+          h(doc, "summary", { text: (labels[kind] || kind) + " · " + items.length }));
+        const load = () => {
+          if (!section.open) return;
+          section.removeEventListener("toggle", load);
+          for (const item of items) section.append(renderRiskCard(item));
+        };
+        section.addEventListener("toggle", load);
+        load();
+        riskSheet.append(section);
+      }
+      if (rows && !rows.length) riskSheet.append(h(doc, "p", { text: bi("暂无检查点", "No findings") }));
+      stage.append(riskSheet);
+    }, { atlasRiskScope: arch ? "architecture" : "change" }, { class: "av-chip-btn av-map-risk-btn" });
+  }
+
+  function renderMapBar(data, graph) {
+    const bar = h(doc, "div", { class: "av-map-bar" });
+    if (mapView.local) {
+      bar.append(returnToMapButton(), h(doc, "b", { text: bi("局部关系", "Direct relationships") + " · " + graph.chosen.title }));
+    } else {
+      const dims = h(doc, "div", { class: "av-map-levels", role: "group", "aria-label": bi("改动层级", "Change level") });
+      for (const [level, label] of levels()) {
+        dims.append(mapButton(level.toUpperCase() + " " + label, () => changeLevel(level),
+          { atlasChangeLevel: level }, { "aria-pressed": String(level === mapView.level) }));
+      }
+      bar.append(dims);
+      if (graph.chosen) {
+        const picker = h(doc, "select", { class: "av-mod-select av-map-picker", dataset: { atlasChangePicker: 1 },
+          "aria-label": bi("定位改动对象", "Find a change"), title: graph.chosen.id,
+          onChange: ev => focusChange(graph.nodes.get(ev.target.value)) });
+        for (const n of graph.all) {
+          const title = n.level === "1d" ? n.id : n.level === "2d" ? n.f.path : n.title + " · " + n.subTitle;
+          picker.append(h(doc, "option", { text: (isChanged(n) ? "" : bi("未改 · ", "Unchanged · ")) + title,
+            value: n.id, selected: n === graph.chosen }));
+        }
+        bar.append(picker);
+      }
+      if (data.changeFlows?.length) bar.append(mapButton(bi("流程解读", "Walkthrough"), () => {
+        mapView.reading = true;
+        state.selected = null;
+        renderAll();
+      }, { atlasReadFlow: 1 }));
+    }
+    bar.append(riskButton(!!mapView.local));
+    stage.append(bar);
+  }
+
+  function mapStatus(n) {
+    if (n.level === "4d" || n.level === "3d") {
+      const count = [...n.files.values()].filter(isChanged).length;
+      return count ? bi(count + " 文件改动", count + " files changed") : bi("未改动", "Unchanged");
+    }
+    return changeLabel(n.change, currentLocale) || bi("未改动", "Unchanged");
+  }
+
+  function renderChangeMap(data) {
+    const level = mapView.level;
+    const local = mapView.local;
+    // Refresh replaces the graph and evicts its per-file slices. A missing
+    // slice is still loading, not evidence that this symbol has no neighbors.
+    if (local && level === "1d" && !getFileSymbolsSlice(local.path)) {
+      const current = payload;
+      const hint = h(doc, "div", { class: "av-empty", text: bi("正在读取函数关系…", "Loading direct links…") });
+      state.selected = null;
+      renderInspector();
+      stage.append(h(doc, "div", { class: "av-map-bar" }, returnToMapButton()), hint);
+      void ensureFileSymbols(local.path).then(slice => {
+        if (destroyed || payload !== current || mapView.local !== local || state.mode !== "flow") return;
+        if (slice && getFileSymbolsSlice(local.path)) renderAll();
+        else hint.textContent = bi("未能读取函数关系", "Could not load symbol links");
+      });
+      return;
+    }
+    const graph = projectMap(data, level, local);
+    const focus = graph.chosen;
+    if (local && !focus) {
+      mapView.local = null;
+      state.selected = null;
+      return renderChangeMap(data);
+    }
+    if (state.selected?.kind === "delta") {
+      const fresh = graph.nodes.get(state.selected.id);
+      state.selected = fresh ? { kind: "delta", id: fresh.id, data: fresh } : null;
+    }
+    renderMapBar(data, graph);
+    if (!focus) {
+      stage.append(h(doc, "div", { class: "av-empty", text: level === "1d"
+        ? bi("这次没有识别到函数改动或新的关系，切到文件层查看。", "No symbol changes detected. Check the file view.")
+        : bi("本次对比没有改动。", "No changes in this comparison.") }));
+      return renderInspector();
+    }
+    if (!local) mapView.anchor = anchorOf(focus);
+    // Each page shows all changed objects on the left, one object's links on
+    // the right. A peer can also have changed; it keeps its own status.
+    const changes = graph.all.filter(isChanged);
+    const left = local ? [focus] : isChanged(focus) ? changes : [focus, ...changes];
+    const chunk = 5;
+    const page = Math.floor(left.indexOf(focus) / chunk);
+    const visible = left.slice(page * chunk, (page + 1) * chunk);
+    const peers = new Map();
+    for (const { peer, row, incoming } of focus.links) {
+      const key = (incoming ? "in:" : "out:") + peer.id;
+      if (!peers.has(key)) peers.set(key, { peer, incoming, rows: [] });
+      peers.get(key).rows.push(row);
+    }
+    const relations = [...peers.values()].sort((a, b) => Number(a.incoming) - Number(b.incoming) || rowCount(b.rows) - rowCount(a.rows));
+    if (focus.internal.length) relations.push({ rows: focus.internal, internal: true });
+    const peerIndex = local ? "page" : "peerPage";
+    const relPage = mapView[peerIndex] = clamp(mapView[peerIndex], 0, Math.max(0, Math.ceil(relations.length / chunk) - 1));
+    const related = relations.slice(relPage * chunk, (relPage + 1) * chunk);
+    const cardWidth = 229;
+    const centerX = local ? 20 : 298, rightX = centerX + cardWidth + 180;
+    const height = Math.max(3, related.length, visible.length) * 99 + 68;
+    const board = createSpatialBoard(rightX + cardWidth + 18, height,
+      JSON.stringify(["delta", level, local?.id || "", page, relPage]), {
+        hintText: local ? bi("箭头从使用方指向被使用方", "Arrows point from user to dependency")
+          : bi("橙色虚线表示改动 · 绿线新增 · 红线移除", "Orange edits · Green additions · Red removals"),
+        onBackgroundClick: () => { state.selected = null; renderInspector(); },
+      });
+    activeBoardCleanup = board.viewport._cleanupPan;
+    stage.append(board.viewport);
+    const place = (el, x, y, w, height, id) => {
+      Object.assign(el.style, { left: x + "px", top: y + "px", width: w + "px", height: height + "px" });
+      if (id) {
+        board.nodeRegistry.set(id, el);
+        board.setBox(id, { x, y, w, h: height });
+      }
+      board.world.append(el);
+    };
+    const caption = (label, x, count, idx, move) => {
+      const el = h(doc, "div", { class: "av-map-caption" }, h(doc, "span", { text: label }));
+      if (count > chunk) {
+        const pages = Math.ceil(count / chunk);
+        el.append(mapButton("‹", () => move(idx - 1), {}, { disabled: idx === 0, "aria-label": bi("上一页", "Previous") }),
+          h(doc, "span", { text: (idx + 1) + "/" + pages }),
+          mapButton("›", () => move(idx + 1), {}, { disabled: idx + 1 === pages, "aria-label": bi("下一页", "Next") }));
+      }
+      place(el, x, 11, cardWidth, 31);
+    };
+    caption(local ? bi("关系中心", "Focus") : bi("本轮改动", "Changes") + " · " + changes.length, centerX,
+      left.length, page, idx => focusChange(left[idx * chunk]));
+    caption((local ? bi("直接关系", "Direct links") : bi("所选对象的关系变化", "Changed links")) + " · " + relations.length,
+      rightX, relations.length, relPage, idx => { mapView[peerIndex] = idx; renderAll(); });
+    const centerY = height / 2 + 15;
+    const atY = (i, total) => centerY + (i - (total - 1) / 2) * 99;
+    const nodeCard = (n, x, y, secondary, key) => {
+      const selected = n === focus && !secondary;
+      const loc = n.level === "1d" ? n.id : n.level === "2d" ? n.f.path : n.subTitle;
+      const type = n.level === "1d"
+        ? n.sym?.kind === "module" ? bi("顶层", "Module") : symKindLabel(n.sym?.kind || "symbol", currentLocale)
+        : n.level.toUpperCase() + (n.layer && currentLocale === "zh" ? " · " + n.layer.title : "");
+      const item = h(doc, "button", { class: "av-map-card" + (selected ? " is-focus" : ""), type: "button",
+        title: loc, dataset: secondary ? { atlasChangePeer: n.id } : { atlasChangeNode: n.id },
+        onClick: ev => {
+          ev.stopPropagation();
+          if (!local && !secondary) focusChange(n, true);
+          else { state.selected = { kind: "delta", id: n.id, data: n }; state.codeTab = "source"; renderInspector(); }
+        } },
+        h(doc, "span", { class: "av-map-meta" }, h(doc, "span", { text: type }),
+          h(doc, "span", { class: "av-map-badge is-" + n.change, text: mapStatus(n) })),
+        h(doc, "strong", { text: n.title }),
+        h(doc, "span", { class: "av-map-path", text: n.subTitle }));
+      place(item, x, y - 42, cardWidth, 84, key);
+    };
+    if (!local) {
+      const stamp = activeStamp();
+      const turn = h(doc, "div", { class: "av-map-turn", dataset: { atlasChangeTurn: 1 }, title: data.turn?.title },
+        h(doc, "span", { text: data.turn ? bi("本轮任务", "This turn") : bi("对比范围", "Comparison") }),
+        h(doc, "strong", { text: data.turn?.title || scopeDisplayTitle(payload, currentLocale) }),
+        stamp && h(doc, "time", { class: "av-record-time", text: bi("记录于 ", "Saved ") + stamp, dataset: { atlasTurnTime: 1 } }),
+        h(doc, "div", { text: bi("修改 ", "Changed ") + [...graph.files.values()].filter(isChanged).length + bi(" 个文件", " files") }),
+        h(doc, "div", { class: "av-map-totals", text: relationSummary(data.changeMap.edges) || bi("无关系增删", "No link changes") }));
+      place(turn, 20, centerY - 114, 210, 228, "@turn");
+    }
+    visible.forEach((n, i) => {
+      const y = atY(i, visible.length);
+      nodeCard(n, centerX, y, false, n.id);
+      if (local || !isChanged(n)) return;
+      board.addWire({ d: "M230 " + centerY + " C278 " + centerY + ",266 " + y + "," + centerX + " " + y,
+        from: "@turn", to: n.id, marker: "none", cls: "av-map-edit" });
+    });
+    const y0 = atY(visible.indexOf(focus), visible.length);
+    related.forEach(({ peer, incoming, rows, internal }, i) => {
+      const y = atY(i, related.length);
+      const key = "peer:" + i;
+      const inspect = () => {
+        state.selected = { kind: "delta", id: focus.id, data: focus };
+        state.codeTab = "source";
+        renderInspector();
+        const line = inspector.querySelector?.('[data-atlas-link-to="' + focus.links.findIndex(x => x.row === rows[0]) + '"]');
+        line?.scrollIntoView?.({ block: "nearest" });
+      };
+      const summary = relationSummary(rows);
+      if (internal) {
+        const details = h(doc, "button", { type: "button", class: "av-map-card av-map-internal", onClick: ev => { ev.stopPropagation(); inspect(); } },
+          h(doc, "strong", { text: bi("内部关系", "Internal links") }),
+          h(doc, "span", { text: summary, title: summary }));
+        place(details, rightX, y - 42, cardWidth, 84);
+      } else nodeCard(peer, rightX, y, true, key);
+      const x = centerX + cardWidth;
+      const mid = x + 68;
+      const start = x + " " + y0;
+      const end = rightX + " " + y;
+      const bend = mid + " " + y0 + "," + (mid - 36) + " " + y;
+      const d = incoming ? "M" + end + " H" + mid + " C" + mid + " " + y + "," + (mid - 36) + " " + y0 + "," + start
+        : "M" + start + " C" + bend + "," + mid + " " + y + " H" + rightX;
+      const added = rows.every(r => r.change === "added"), dropped = rows.every(r => r.change === "removed");
+      const marker = internal ? "none" : added ? "url(#arr-add)" : dropped ? "url(#arr-drop)" : "url(#arr-def)";
+      board.addWire({ d, from: incoming ? key : focus.id, to: incoming ? focus.id : key, marker,
+        cls: internal ? "av-map-inner" : added ? "is-added" : dropped ? "av-map-drop" : "",
+        label: internal ? bi("展开明细", "Details") : (incoming ? "← " : "") + summary + (incoming ? "" : " →"),
+        labelTitle: summary, labelX: x + 105, labelY: y, onClick: inspect });
+    });
+    if (!related.length) place(h(doc, "div", { class: "av-map-empty",
+      text: local ? bi("未识别到直接关系", "No direct links detected") : bi("此对象没有新增或移除的关系", "No links added or removed") }),
+      rightX, centerY - 32, cardWidth, 64);
+    renderInspector();
+  }
+
+  function renderChangeInspector(n, kicker, title, body) {
+    const local = mapView.local;
+    const gone = n.change === "removed" && (n.level === "1d" || n.level === "2d" || !findFile(n.f.path));
+    kicker.textContent = n.level.toUpperCase() + " · " + mapStatus(n);
+    title.textContent = n.title;
+    const buttons = h(doc, "div", { class: "av-map-tools" });
+    const canLocate = !gone && (n.level !== "4d" || findModule(n.id));
+    if (canLocate) {
+      buttons.append(mapButton(bi("在架构中定位 ↗", "Locate in architecture ↗"), () => locateNode(n), { atlasLocate: 1 }));
+      if (local?.id !== n.id) buttons.append(mapButton(bi("局部关系", "Direct links"), () => {
+        mapView.local = { id: n.id, path: n.f.path };
+        mapView.page = 0;
+        state.selected = null;
+        renderAll();
+      }, { atlasNeighbors: 1 }));
+    }
+    if (!local && n.level !== "1d") {
+      const next = n.level === "4d" ? "3d" : n.level === "3d" ? "2d" : "1d";
+      buttons.append(mapButton(bi("下钻 ", "Open ") + next.toUpperCase(), () => {
+        mapView.anchor = anchorOf(n);
+        changeLevel(next);
+      }, { atlasChangeDrill: next }));
+    }
+    body.append(buttons);
+    if (n.level === "1d" || n.level === "2d") {
+      body.append(h(doc, "p", { class: "av-map-location", text: n.id }));
+    } else {
+      for (const file of n.files.values()) {
+        body.append(mapButton(file.path, () => {
+          mapView.anchor = { path: file.path };
+          mapView.local = null;
+          changeLevel("2d");
+        }, {}, { class: "av-map-file" }));
+      }
+    }
+    const rows = [...n.links.map(link => link.row), ...n.internal];
+    if (rows.length) {
+      body.append(h(doc, "h4", { text: local ? bi("当前直接关系", "Direct links") : bi("关系变化", "Link changes") }));
+      for (const [i, row] of rows.entries()) {
+        const old = row.change === "removed";
+        const mark = old ? bi("移除", "Removed") : row.change === "added" ? bi("新增", "Added") : "";
+        const line = row.line ? " · " + (old ? bi("改前 ", "Before ") : "") + "L" + row.line : "";
+        const endpoint = (id, path) => !id ? basename(path) : id.endsWith("#<module>") ? basename(path) : id.split("#").pop();
+        const label = endpoint(row.source, row.sourcePath) + " → " + endpoint(row.target, row.targetPath);
+        const open = () => {
+          mapView.returnToMap = true;
+          drillIntoFile(row.sourcePath, row.source);
+        };
+        const canOpen = findFile(row.sourcePath)?.change !== "removed" && findFile(row.sourcePath);
+        body.append(h(doc, canOpen ? "button" : "div", { type: "button", class: "av-map-link is-" + row.change,
+          dataset: { atlasLinkTo: i >= n.links.length ? -1 : i }, onClick: canOpen ? open : undefined,
+          title: (row.source || row.sourcePath) + " → " + (row.target || row.targetPath) },
+          h(doc, "span", { text: mark + " " + relationKind(row.kind) + (row.count > 1 ? " ×" + row.count : "") + line }),
+          h(doc, "div", { text: label })));
+      }
+    }
+    if (n.level === "1d" || n.level === "2d") {
+      mountCodeViewer(body, { path: n.f.path, symbolId: n.sid, allowSymbolDiff: !!n.sid && isChanged(n) });
+    }
+  }
+
   function renderFlowView() {
     clearStage();
     const data = ov();
@@ -2088,16 +2928,17 @@ export function mountAtlasViewer(options) {
       stage.append(h(doc, "div", { class: "av-empty", text: bi("正在等待图谱数据…", "Waiting for graph data…") }));
       return;
     }
+    if (data.changeMap?.available && !mapView.reading) return renderChangeMap(data);
+    if (data.changeMap?.available) stage.append(h(doc, "div", { class: "av-map-bar" }, returnToMapButton(), riskButton(false)));
+    else stage.append(h(doc, "div", { class: "av-map-unavailable",
+      text: bi("缺少改动前后的关系记录，无法判断调用增删。", "Before/after evidence unavailable. Link changes are unknown.") }));
     const scroll = h(doc, "div", { class: "av-stage-scroll" });
     stage.append(scroll);
 
     const impact = data.impact || { scale: "local", label: localizeScale("local", null, currentLocale), changedFileCount: 0, changedModuleCount: 0 };
     const turn = data.turn;
 
-    const allFlows = data.changeFlows || [];
-    const filteredFlows = state.flowModuleFilter
-      ? allFlows.filter(fl => fl.steps.some(st => st.moduleId === state.flowModuleFilter))
-      : allFlows;
+    const filteredFlows = visibleFlows(data);
 
     const banner = h(doc, "section", { class: "av-flow-banner", dataset: { atlasFlowBanner: "1" } });
     const topRow = h(doc, "div", { class: "av-flow-banner-top" });
@@ -2202,11 +3043,10 @@ export function mountAtlasViewer(options) {
 
     if (state.selectedFlowIdx >= filteredFlows.length) state.selectedFlowIdx = 0;
     const activeFlow = filteredFlows[state.selectedFlowIdx];
-    if (state.selectedStepIdx >= activeFlow.steps.length) state.selectedStepIdx = 0;
-    const activeStep = activeFlow.steps[state.selectedStepIdx];
+    if (activeFlow && state.selectedStepIdx >= activeFlow.steps.length) state.selectedStepIdx = 0;
     const isNarrowViewport = typeof window !== "undefined" && Number(window.innerWidth) > 0 && window.innerWidth <= 680;
-    if (!isNarrowViewport && (!state.selected || state.selected.kind !== "step")) {
-      state.selected = { kind: "step", id: `${activeFlow.id}:${state.selectedStepIdx}`, data: { flow: activeFlow, step: activeStep, stepIdx: state.selectedStepIdx } };
+    if (activeFlow && !isNarrowViewport && (!state.selected || state.selected.kind !== "step")) {
+      state.selected = flowSelection(activeFlow, state.selectedStepIdx);
     }
 
     const flowsList = h(doc, "div", { class: "av-flows-list" });
@@ -2249,7 +3089,7 @@ export function mountAtlasViewer(options) {
           state.selectedFlowIdx = fIdx;
           state.selectedStepIdx = sIdx;
           state.codeTab = step.symbolId ? "symbolDiff" : "diff";
-          state.selected = { kind: "step", id: `${flow.id}:${sIdx}`, data: { flow, step, stepIdx: sIdx } };
+          state.selected = flowSelection(flow, sIdx);
           renderAll();
         };
         const stepNote = localizeStepChangeNote(step, currentLocale);
@@ -2290,7 +3130,7 @@ export function mountAtlasViewer(options) {
     });
     scroll.append(flowsList);
 
-    const allRisks = data.risks || [];
+    const allRisks = data.changeMap ? [] : data.risks || [];
     if (allRisks.length > 0 && (impact.scale !== "local" || allRisks.some(r => r.severity === "high"))) {
       const riskSec = h(doc, "section", { class: "av-flow-group", style: "margin-top:14px;" },
         h(doc, "div", { class: "av-flow-group-head" },
@@ -2373,24 +3213,29 @@ export function mountAtlasViewer(options) {
       if (activeAiMenuEl) activeAiMenuEl.classList.remove("is-open");
     };
 
-    const dimSpec = buildCurrentDimAnnotateSpec(data);
-    if (dimSpec) {
-      const icon = hostCaps.canDispatchAgent ? "⚡" : "✨";
-      const label = dimSpec.total > 0 && dimSpec.annotated >= dimSpec.total
-        ? bi(`${icon} 重补${dimSpec.dimLabel} (${dimSpec.annotated}/${dimSpec.total})`, `${icon} Refresh ${dimSpec.dimLabel} (${dimSpec.annotated}/${dimSpec.total})`)
-        : bi(`${icon} 补全${dimSpec.dimLabel} (${dimSpec.annotated}/${dimSpec.total})`, `${icon} Annotate ${dimSpec.dimLabel} (${dimSpec.annotated}/${dimSpec.total})`);
+    const layer = state.level;
+    const dimSpec = onAnnotate ? null : buildCurrentDimAnnotateSpec(data);
+    const icon = hostCaps.canDispatchAgent ? "⚡" : "✨";
+    if (!repositoryScope() && (onAnnotate || dimSpec)) {
+      const progress = dimSpec ? ` (${dimSpec.annotated}/${dimSpec.total})` : "";
+      const layerName = dimSpec?.dimLabel || localizeLayer(layer, currentLocale);
+      const filled = dimSpec && dimSpec.total > 0 && dimSpec.annotated >= dimSpec.total;
+      const title = filled
+        ? bi(`重补${layerName}${progress}`, `Refresh ${layerName}${progress}`)
+        : bi(`补全${layerName}${progress}`, `Annotate ${layerName}${progress}`);
       aiButtons.push(h(doc, "button", {
         type: "button",
         class: "av-ai-nudge-btn",
-        dataset: { atlasAiPromptBtn: dimSpec.dim },
-        title: hostCaps.canDispatchAgent
-          ? bi(`点击派发 Agent 补全当前${dimSpec.dimLabel}`, `Dispatch an agent to annotate ${dimSpec.dimLabel}`)
-          : bi(`点击获取或复制当前${dimSpec.dimLabel}的精准 AI 补全指令`, `Copy a targeted AI prompt for ${dimSpec.dimLabel}`),
-        text: label,
+        dataset: { atlasAiPromptBtn: layer },
+        title: onAnnotate ? title : hostCaps.canDispatchAgent
+          ? bi(`点击派发 Agent 补全当前${layerName}`, `Dispatch an agent to annotate ${layerName}`)
+          : bi(`点击获取或复制当前${layerName}的精准 AI 补全指令`, `Copy a targeted AI prompt for ${layerName}`),
+        text: onAnnotate ? title : `${icon} ${title}`,
         onClick: ev => {
           ev.stopPropagation();
           closeAiMenu();
-          openAnnotateModal(dimSpec);
+          if (onAnnotate) void annotateNative({ scope: "layer", layer });
+          else openAnnotateModal(dimSpec);
         },
       }));
     }
@@ -2400,12 +3245,15 @@ export function mountAtlasViewer(options) {
         type: "button",
         class: "av-annotate-all-btn",
         dataset: { atlasAnnotateAll: "1" },
-        title: bi("一次性从功能层到核心函数层全仓补全说明（含测试目录，支持断点续跑）", "Annotate all 4 layers (4D → 1D, including tests) in resumable batches"),
-        text: bi("🚀 全仓四层补全", "🚀 Annotate All 4D→1D"),
+        title: onAnnotate
+          ? (currentLocale === "en" ? "Start annotation across all four layers" : "启动全仓四层标注")
+          : bi("一次性从功能层到核心函数层全仓补全说明（含测试目录，支持断点续跑）", "Annotate all four layers (including tests) in resumable batches"),
+        text: bi("🚀 全仓四层补全", "Annotate all four layers"),
         onClick: ev => {
           ev.stopPropagation();
           closeAiMenu();
-          openAnnotateModal(buildFullRepoAnnotateSpec(data));
+          if (onAnnotate) void annotateNative({ scope: "all" });
+          else openAnnotateModal(buildFullRepoAnnotateSpec(data));
         },
       }));
     }
@@ -2416,7 +3264,7 @@ export function mountAtlasViewer(options) {
         type: "button",
         class: "av-ai-menu-trigger",
         dataset: { atlasAiMenuBtn: "1" },
-        text: hostCaps.canDispatchAgent ? bi("⚡ AI 注释 ▾", "⚡ AI Notes ▾") : bi("✨ AI 注释 ▾", "✨ AI Notes ▾"),
+        text: onAnnotate ? bi("AI 注释 ▾", "AI annotations ▾") : hostCaps.canDispatchAgent ? bi("⚡ AI 注释 ▾", "⚡ AI Notes ▾") : bi("✨ AI 注释 ▾", "✨ AI Notes ▾"),
         onClick: ev => {
           ev.stopPropagation();
           state.aiMenuOpen = !state.aiMenuOpen;
@@ -2441,6 +3289,8 @@ export function mountAtlasViewer(options) {
       }));
     }
 
+    if (mapView.returnToMap) trail.prepend(returnToMapButton());
+    actions.append(riskButton(true));
     crumbs.append(trail, actions);
     stage.append(crumbs);
 
@@ -2495,7 +3345,7 @@ export function mountAtlasViewer(options) {
     const boardW = Math.max(820, PAD_X * 2 + columns.length * NODE_W + Math.max(0, columns.length - 1) * COL_GAP);
     const boardH = Math.max(480, PAD_TOP + contentH + PAD_BOTTOM);
 
-    const viewKey = `4d:${state.onlyChanged}:${payload.revision}`;
+    const viewKey = JSON.stringify(["4d", state.onlyChanged]);
     const board = createSpatialBoard(boardW, boardH, viewKey, {
       hintText,
       onBackgroundClick: () => { state.selected = null; board.applyHighlight(null); renderInspector(); },
@@ -2638,7 +3488,7 @@ export function mountAtlasViewer(options) {
       const showPill = rel.primary || rel.protocol || prodRels.length <= 8;
       let pillText = "";
       if (showPill) {
-        if (rel.label) pillText = rel.label.length > 16 ? rel.label.slice(0, 15) + "…" : rel.label;
+        if (rel.label) pillText = relationLabel(rel, true);
         else if (rel.protocol) pillText = bi("协议桥接", "Protocol bridge");
         else pillText = rel.calls ? bi(`${rel.calls} 调用`, `${rel.calls} calls`) : bi(`${rel.imports} 导入`, `${rel.imports} imports`);
       }
@@ -2653,7 +3503,7 @@ export function mountAtlasViewer(options) {
         marker: rel.protocol ? "url(#arr-proto)" : "url(#arr-def)",
         litMarker: rel.protocol ? "url(#arr-proto)" : rel.change === "added" ? "url(#arr-add)" : rel.change === "modified" ? "url(#arr-mod)" : "url(#arr-lit)",
         label: pillText,
-        labelTitle: rel.label || pillText,
+        labelTitle: relationLabel(rel) || pillText,
         labelX: lblPos.x,
         labelY: lblPos.y,
         isProto: Boolean(rel.protocol),
@@ -2675,7 +3525,7 @@ export function mountAtlasViewer(options) {
         for (const m of testMods) {
           drawer.append(h(doc, "button", {
             type: "button",
-            class: "av-dock-row",
+            class: "av-dock-row" + (state.selected?.id === m.id ? " is-selected" : ""),
             dataset: { atlasModule: m.id },
             onClick: () => drillIntoModule(m.id),
           },
@@ -2755,7 +3605,7 @@ export function mountAtlasViewer(options) {
     const boardW = frameX + frameW + (hasRightZone ? EXT_GAP + PORTAL_W : 0) + 48;
     const boardH = frameY + frameH + 74;
 
-    const viewKey = `3d:${mid}:${state.onlyChanged}:${payload.revision}`;
+    const viewKey = JSON.stringify(["3d", mid, state.onlyChanged]);
     const board = createSpatialBoard(boardW, boardH, viewKey, {
       hintText,
       onBackgroundClick: () => { state.selected = null; board.applyHighlight(null); renderInspector(); },
@@ -2945,7 +3795,7 @@ export function mountAtlasViewer(options) {
       if (keepVisible) ambient3dVisible += 1;
       const geom = routeSchematicEdge(a, b, counters, { corridorTop: bizTopY - 10, corridorBottom: bizTopY + bizAreaH + 8 });
       const sw = computeEdgeStroke(rel.calls, rel.imports, { base: 1.15, max: 3.6 });
-      const label = rel.label ? (rel.label.length > 16 ? rel.label.slice(0, 15) + "…" : rel.label) : (bizRels.length <= 6 && rel.calls ? bi(`${rel.calls} 调用`, `${rel.calls} calls`) : "");
+      const label = relationLabel(rel, true) || (bizRels.length <= 6 && rel.calls ? bi(`${rel.calls} 调用`, `${rel.calls} calls`) : "");
       const lblPos = placeEdgeLabel(geom.labelX, geom.labelY, label, labelObstacles, placedLabels3d);
       board.addWire({
         d: geom.d,
@@ -2955,7 +3805,7 @@ export function mountAtlasViewer(options) {
         cls: [sw.tier, rel.change === "added" ? "is-added" : rel.change === "modified" ? "is-modified" : ""].filter(Boolean).join(" "),
         strokeWidth: sw.width,
         label,
-        labelTitle: rel.label || label,
+        labelTitle: relationLabel(rel) || label,
         labelX: lblPos.x,
         labelY: lblPos.y,
         ambientHidden: !keepVisible,
@@ -2987,7 +3837,7 @@ export function mountAtlasViewer(options) {
         ly = hb.y - 18;
       }
       const sw = computeEdgeStroke(rel.calls, rel.imports, { base: 1.1, max: 2.6 });
-      const lblPos = placeEdgeLabel(lx, ly, rel.label || "", labelObstacles, placedLabels3d);
+      const lblPos = placeEdgeLabel(lx, ly, relationLabel(rel), labelObstacles, placedLabels3d);
       board.addWire({
         d,
         from: rel.from,
@@ -2997,7 +3847,7 @@ export function mountAtlasViewer(options) {
         strokeWidth: sw.width,
         marker: "url(#arr-hub)",
         litMarker: "url(#arr-lit)",
-        label: rel.label || "",
+        label: relationLabel(rel),
         labelX: lblPos.x,
         labelY: lblPos.y,
         onClick: () => {
@@ -3053,7 +3903,7 @@ export function mountAtlasViewer(options) {
             testFlag ? h(doc, "span", { class: "av-search-tag", text: bi("测试", "Test") }) : null,
             rel.protocol ? h(doc, "span", { class: "av-badge-proto", text: bi("协议", "Proto") }) : null,
           ),
-          h(doc, "div", { class: "av-portal-sub", text: rel.label || (rel.protocol ? bi("跨语言协议桥接", "Cross-language protocol bridge") : bi(`${rel.calls} 调用 · ${rel.imports} 导入`, `${rel.calls} calls · ${rel.imports} imports`)) }),
+          h(doc, "div", { class: "av-portal-sub", text: relationLabel(rel) || (rel.protocol ? bi("跨语言协议桥接", "Cross-language protocol bridge") : bi(`${rel.calls} 调用 · ${rel.imports} 导入`, `${rel.calls} calls · ${rel.imports} imports`)) }),
           h(doc, "div", { class: "av-portal-foot" },
             h(doc, "span", { text: bi("外部功能板块", "External module") }),
             h(doc, "button", {
@@ -3075,7 +3925,7 @@ export function mountAtlasViewer(options) {
         // Glowing Wall Port Terminal right ON the 4D container wall!
         const wallPort = h(doc, "div", {
           class: `av-wall-port${rel.protocol ? " is-proto" : ""}`,
-          title: `${isLeft ? `${peerMod?.name || peer} → ${mod?.name || mid}` : `${mod?.name || mid} → ${peerMod?.name || peer}`}${rel.label ? `：${rel.label}` : ""}`,
+          title: `${isLeft ? `${peerMod?.name || peer} → ${mod?.name || mid}` : `${mod?.name || mid} → ${peerMod?.name || peer}`}${rel.label ? `：${relationLabel(rel)}` : ""}`,
           dataset: { atlasWallPort: `${side}:${peer}` },
           onMouseEnter: () => board.applyHighlight(portalId),
           onMouseLeave: () => board.applyHighlight(null),
@@ -3184,7 +4034,7 @@ export function mountAtlasViewer(options) {
         for (const t of tests) {
           drawer.append(h(doc, "button", {
             type: "button",
-            class: "av-dock-row",
+            class: "av-dock-row" + (state.selected?.id === t.id ? " is-selected" : ""),
             dataset: { atlasSubmodule: t.id },
             onClick: () => drillIntoSubmodule(mid, t.id),
           }, h(doc, "span", { text: bi(`${t.name} (${t.fileCount} 文件)`, `${t.name} (${t.fileCount} files)`) }), h(doc, "span", { style: "color:var(--accent);", text: bi("进入代码层 →", "Code 2D →") })));
@@ -3322,7 +4172,7 @@ export function mountAtlasViewer(options) {
     const boardW = frameX + frameW + (outPortals.length ? EXT_GAP + PORTAL_W : 0) + 44;
     const boardH = frameY + frameH + 72;
 
-    const viewKey = `2d:${mid}:${sid}:${expandAll}:${state.onlyChanged}:${payload.revision}`;
+    const viewKey = JSON.stringify(["2d", mid, sid, state.expandedTrays.has(trayKey), state.onlyChanged]);
     const board = createSpatialBoard(boardW, boardH, viewKey, {
       hintText,
       onBackgroundClick: () => { state.selected = null; board.applyHighlight(null); renderInspector(); },
@@ -3374,6 +4224,7 @@ export function mountAtlasViewer(options) {
 
         const selectFileCard = () => {
           state.selected = { kind: "file", id: f.path, data: f };
+          if (!repositoryScope()) onSelectFile?.(f.path);
           state.codeTab = "diff";
           for (const el of board.nodeRegistry.values()) {
             el.classList.remove("is-selected");
@@ -3645,8 +4496,13 @@ export function mountAtlasViewer(options) {
     const path = state.filePath;
     const slice = getFileSymbolsSlice(path);
     if (!slice) {
-      stage.append(h(doc, "div", { class: "av-empty", text: bi("正在按需加载当前文件的函数层调用图…", "Loading function call graph for this file…") }));
-      void ensureFileSymbols(path).then(() => { if (!destroyed && state.level === "1d" && state.filePath === path) renderArchView(); });
+      const loading = h(doc, "div", { class: "av-empty", text: bi("正在按需加载当前文件的函数层调用图…", "Loading function call graph for this file…") });
+      stage.append(loading);
+      void ensureFileSymbols(path).then(() => {
+        if (destroyed || state.level !== "1d" || state.filePath !== path || loading.parentNode !== stage) return;
+        if (getFileSymbolsSlice(path)) renderArchView();
+        else loading.textContent = bi("暂时无法读取此文件的函数层，请刷新图谱。", "Function graph unavailable. Refresh the graph to retry.");
+      });
       return;
     }
 
@@ -3790,8 +4646,8 @@ export function mountAtlasViewer(options) {
     const boardW = Math.max(760, frameX * 2 + frameW);
     const boardH = Math.max(420, frameY + frameH + 72);
 
-    const foldedSig = [...state.expandedClasses].sort().join(",");
-    const viewKey = `1d:${path}:${effectiveLimit}:${foldedSig}:${payload.revision}`;
+    const expanded = [...state.expandedClasses].filter(id => classMap.has(id)).sort();
+    const viewKey = JSON.stringify(["1d", path, requestedLimit, expanded]);
     const board = createSpatialBoard(boardW, boardH, viewKey, {
       hintText,
       onBackgroundClick: () => { state.selected = null; board.applyHighlight(null); renderInspector(); },
@@ -4277,6 +5133,7 @@ export function mountAtlasViewer(options) {
                           text: hostCaps.canDispatchAgent ? bi("⚡ 补语义", "⚡ Annotate") : bi("✨ 补语义", "✨ Annotate"),
                           onClick: () => {
                             void triggerSingleAnnotate({
+                              target: { scope: "node", layer: "1d", targetId: `${edgeFromId}->${edgeToId}` },
                               title: bi(`补全调用语义「${edgeFromLabel} → ${edgeToLabel}」`, `Annotate call "${edgeFromLabel} → ${edgeToLabel}"`),
                               subtitle: bi(
                                 `说明函数「${edgeFromLabel}」调用「${edgeToLabel}」(L${item.edge.line}) 具体完成什么任务。`,
@@ -4407,6 +5264,42 @@ export function mountAtlasViewer(options) {
     if (!choices.some(([k]) => k === state.codeTab)) state.codeTab = choices[0][0];
     const codeHost = h(doc, "div");
 
+    function showSource(source) {
+      const removed = symbolsById.get(symbolId)?.change === "removed";
+      if (onOpenExternalSource && (source.path !== path || (removed && !source.historical))) {
+        codeHost.append(h(doc, "div", { role: "alert",
+          text: bi("图谱源码版本已变化，请重新读取。", "The source revision changed. Refresh the graph to reload it."),
+        }));
+        return;
+      }
+      if (source.historical) {
+        codeHost.append(h(doc, "span", { class: "av-search-tag",
+          text: bi("保留源码 · 只读", "Retained source · Read-only"),
+        }));
+      }
+      if (onOpenExternalSource && !removed && source.historical === false && source.sha256) {
+        const jump = h(doc, "button", {
+          type: "button",
+          class: "av-code-tab",
+          dataset: { atlasPreviewOpenSource: "" },
+          text: bi("在工作间打开源码", "Open source in Workroom"),
+          onClick: async () => {
+            const signal = activeAbort?.signal;
+            jump.disabled = true;
+            try {
+              await onOpenExternalSource(symbolId, source, signal);
+            } catch (error) {
+              if (!destroyed && !signal?.aborted) setStatus(error.message, "error");
+            } finally {
+              if (jump.isConnected) jump.disabled = false;
+            }
+          },
+        });
+        codeHost.append(jump);
+      }
+      codeHost.append(renderSourceLines(doc, source));
+    }
+
     const loadActive = () => {
       clearNode(codeHost);
       const tab = state.codeTab;
@@ -4446,20 +5339,20 @@ export function mountAtlasViewer(options) {
         });
       } else if (tab === "source" && symbolId && loadSource) {
         if (sourceCache.has(symbolId)) {
-          codeHost.append(renderSourceLines(doc, sourceCache.get(symbolId)));
+          showSource(sourceCache.get(symbolId));
           return;
         }
         codeHost.append(h(doc, "div", { style: "font-size:12px;color:var(--text-dim);", text: bi("正在读取源码…", "Loading source…") }));
         const sig = activeAbort ? activeAbort.signal : undefined;
         void Promise.resolve(loadSource(symbolId, sig)).then(res => {
-          if (destroyed) return;
+          if (destroyed || sig?.aborted) return;
           sourceCache.set(symbolId, res);
           if (state.codeTab === "source") {
             clearNode(codeHost);
-            codeHost.append(renderSourceLines(doc, res));
+            showSource(res);
           }
         }).catch(err => {
-          if (!destroyed) { clearNode(codeHost); codeHost.append(h(doc, "div", { style: "color:var(--red);font-size:12px;", text: err.message })); }
+          if (!destroyed && !sig?.aborted) { clearNode(codeHost); codeHost.append(h(doc, "div", { style: "color:var(--red);font-size:12px;", text: err.message })); }
         });
       }
     };
@@ -4468,6 +5361,7 @@ export function mountAtlasViewer(options) {
       tabs.append(h(doc, "button", {
         type: "button",
         class: `av-code-tab${state.codeTab === key ? " is-active" : ""}`,
+        dataset: { atlasCodeTab: key },
         text: label,
         onClick: () => {
           state.codeTab = key;
@@ -4488,16 +5382,20 @@ export function mountAtlasViewer(options) {
     clearNode(inspector);
     const wasOpen = inspector.classList.contains("is-open");
     const sel = state.selected;
+    const sameBoard = lastInspectorPan?.viewKey === activeBoardKey;
     if (!sel || !ov()) {
       inspector.classList.remove("is-open");
-      lastInspectorPannedKey = "";
-      if (wasOpen && activeBoardSyncInspector) activeBoardSyncInspector(true, false, null);
+      lastInspectorPan = null;
+      syncInspectorLayout();
+      // Closing a detail while going back must not recenter the destination.
+      if (wasOpen && sameBoard && activeBoardSyncInspector) activeBoardSyncInspector(true, false, null);
       return;
     }
+    if (sel.kind === "symbol" && symbolsById.has(sel.id)) sel.data = symbolsById.get(sel.id);
     inspector.classList.add("is-open");
-    const selKey = `${boardCam.key}|${sel.kind}|${sel.id}`;
-    if (activeBoardSyncInspector && (!wasOpen || selKey !== lastInspectorPannedKey)) {
-      lastInspectorPannedKey = selKey;
+    syncInspectorLayout();
+    if (activeBoardSyncInspector && (!wasOpen || !sameBoard || sel.kind !== lastInspectorPan.kind || sel.id !== lastInspectorPan.id)) {
+      lastInspectorPan = { viewKey: activeBoardKey, kind: sel.kind, id: sel.id };
       activeBoardSyncInspector(wasOpen, true, sel);
     }
 
@@ -4505,25 +5403,49 @@ export function mountAtlasViewer(options) {
     const headKicker = h(doc, "div", { class: "av-ins-kicker" });
     const headTitle = h(doc, "div", { class: "av-ins-title" });
     const insBody = h(doc, "div", { class: "av-ins-body" });
+    const currentDock = effectiveDock();
+    const dockButtons = [
+      ["right", bi("右侧", "Right"), bi("停靠右侧分栏", "Dock inspector right")],
+      ["bottom", bi("底部", "Bottom"), bi("停靠底部抽屉（窄窗推荐）", "Dock inspector bottom")],
+      ["float", bi("浮层", "Float"), bi("浮动覆盖在画布右侧", "Float inspector over canvas")],
+    ].map(([mode, label, titleText]) => h(doc, "button", {
+      type: "button",
+      class: `av-ins-dock-btn${currentDock === mode ? " is-active" : ""}`,
+      text: label,
+      title: titleText,
+      "aria-pressed": currentDock === mode ? "true" : "false",
+      dataset: { atlasInspectorDock: mode },
+      onClick: () => {
+        layoutState.pinnedDock = mode;
+        saveLayoutState();
+        syncInspectorLayout();
+        renderInspector();
+      },
+    }));
 
     inspector.append(
+      createInspectorResizer(),
       h(doc, "div", { class: "av-ins-head" },
         h(doc, "div", { class: "av-ins-title-wrap" }, headKicker, headTitle),
-        h(doc, "button", {
-          type: "button",
-          class: "av-ins-close",
-          text: "×",
-          title: bi("关闭详情面板", "Close Inspector"),
-          onClick: () => {
-            state.selected = null;
-            if (activeBoardResetHighlight) activeBoardResetHighlight();
-            renderInspector();
-          },
-        }),
+        h(doc, "div", { class: "av-ins-head-controls" },
+          h(doc, "div", { class: "av-ins-dock-group", role: "group", "aria-label": bi("详情栏布局", "Inspector layout") }, ...dockButtons),
+          h(doc, "button", {
+            type: "button",
+            class: "av-ins-close",
+            text: "×",
+            title: bi("关闭详情面板", "Close Inspector"),
+            onClick: () => {
+              state.selected = null;
+              if (activeBoardResetHighlight) activeBoardResetHighlight();
+              renderInspector();
+            },
+          }),
+        ),
       ),
       insBody,
     );
 
+    if (sel.kind === "delta") return renderChangeInspector(sel.data, headKicker, headTitle, insBody);
     if (sel.kind === "step") {
       const { step, stepIdx } = sel.data;
       const mod = findModule(step.moduleId);
@@ -4570,7 +5492,7 @@ export function mountAtlasViewer(options) {
       mountCodeViewer(codeSec, { path: step.path, symbolId: step.symbolId, allowSymbolDiff: step.change !== "unchanged" });
       if (codeSec.childNodes.length) insBody.append(codeSec);
 
-      const matchedRisks = (data.risks || []).filter(r => (step.symbolId ? r.symbolId === step.symbolId : r.path === step.path));
+      const matchedRisks = (data.changeMap?.risks || data.risks || []).filter(r => (step.symbolId ? r.symbolId === step.symbolId : r.path === step.path));
       if (matchedRisks.length) {
         const rSec = h(doc, "div", { class: "av-ins-section" },
           h(doc, "div", { class: "av-ins-sec-title", text: bi(`关联风险与旁路边界 (${matchedRisks.length})`, `Risks & Untouched Callers (${matchedRisks.length})`) }),
@@ -4592,7 +5514,7 @@ export function mountAtlasViewer(options) {
             onClick: () => {
               state.selectedStepIdx = idx;
               state.codeTab = targetStep.symbolId ? "symbolDiff" : "diff";
-              state.selected = { kind: "step", id: `${sel.data.flow.id}:${idx}`, data: { flow: sel.data.flow, step: targetStep, stepIdx: idx } };
+              state.selected = flowSelection(sel.data.flow, idx);
               renderAll();
             },
           },
@@ -4640,10 +5562,11 @@ export function mountAtlasViewer(options) {
           type: "button",
           class: "av-btn-violet",
           dataset: { atlasAnnotateOne: "module" },
-          text: bi(`${icon} 补全此板块（含结构层）`, `${icon} Annotate Module (+3D)`),
+          text: onAnnotate ? bi("补全此板块", "Annotate this module") : bi(`${icon} 补全此板块（含结构层）`, `${icon} Annotate Module (+3D)`),
           onClick: () => {
             const connRels = (data.relations || []).filter(r => r.from === mod.id || r.to === mod.id).map(r => `${r.from}->${r.to}`);
             void triggerSingleAnnotate({
+              target: { scope: "node", layer: "4d", targetId: mod.id },
               title: bi(`补全功能板块「${mod.name}」`, `Annotate Module "${mod.name}"`),
               subtitle: bi(
                 `为板块 ${mod.id} 补充职责、能力标签、内部结构子模块与相邻跨板块关系说明。`,
@@ -4723,10 +5646,11 @@ export function mountAtlasViewer(options) {
           type: "button",
           class: "av-btn-violet",
           dataset: { atlasAnnotateOne: "submodule" },
-          text: bi(`${subIcon} 补全此子模块（含代码层）`, `${subIcon} Annotate Submodule (+2D)`),
+          text: onAnnotate ? bi("补全此子模块", "Annotate this submodule") : bi(`${subIcon} 补全此子模块（含代码层）`, `${subIcon} Annotate Submodule (+2D)`),
           onClick: () => {
             const batchPaths = (sub.paths || []).slice(0, 25);
             void triggerSingleAnnotate({
+              target: { scope: "node", layer: "3d", targetId: sub.id },
               title: bi(`补全结构子模块「${sub.name}」及代码层文件`, `Annotate Submodule "${sub.name}" & Files`),
               subtitle: bi(`为子模块 ${sub.name} 及前 ${batchPaths.length} 个源码文件补充说明。`, `Annotate submodule "${sub.name}" and its first ${batchPaths.length} files.`),
               prompt: [
@@ -4774,7 +5698,7 @@ export function mountAtlasViewer(options) {
               h(doc, "span", { text: x.dir === "in" ? bi(`◀ 来自外部板块：${peer?.name || x.moduleId}`, `◀ From external: ${peer?.name || x.moduleId}`) : bi(`▶ 指向外部板块：${peer?.name || x.moduleId}`, `▶ To external: ${peer?.name || x.moduleId}`) }),
               h(doc, "span", { style: "font-size:11px;color:var(--text-dim);", text: bi(`${x.calls || 0}调用·${x.imports || 0}导入`, `${x.calls || 0}c·${x.imports || 0}i`) }),
             ),
-            parentRel?.label ? h(doc, "div", { class: "av-rel-label", text: parentRel.label }) : null,
+            parentRel?.label ? h(doc, "div", { class: "av-rel-label", text: relationLabel(parentRel) }) : null,
             x.samples?.length ? h(doc, "div", { class: "av-rel-samples", text: x.samples.slice(0, 2).join("  |  ") }) : null,
           ));
         }
@@ -4831,9 +5755,10 @@ export function mountAtlasViewer(options) {
         type: "button",
         class: "av-btn-violet",
         dataset: { atlasAnnotateOne: "edge" },
-        text: bi(`${edgeIcon} 补全此关系语义`, `${edgeIcon} Annotate Relation`),
+        text: onAnnotate ? bi("补全此关系语义", "Annotate this relationship") : bi(`${edgeIcon} 补全此关系语义`, `${edgeIcon} Annotate Relation`),
         onClick: () => {
           void triggerSingleAnnotate({
+            target: { scope: "node", layer: dim, targetId: `${edge.from}->${edge.to}` },
             title: bi(`补全${dimName}关系「${fromName} → ${toName}」`, `Annotate ${dimName} Relation "${fromName} → ${toName}"`),
             subtitle: bi(`说明「${fromName}」依赖「${toName}」具体完成什么职责。`, `Explain what "${fromName}" relies on "${toName}" to do.`),
             prompt: [
@@ -4848,6 +5773,7 @@ export function mountAtlasViewer(options) {
 
       insBody.append(h(doc, "div", { class: "av-ins-section" },
         h(doc, "div", { class: "av-ins-sec-title", text: bi("协作语义（A 靠 B 干什么）", "Semantics (A relies on B to…)") }),
+        edge.label && edge.labelStale ? renderSourceBadge(doc, "ai", true, currentLocale) : null,
         h(doc, "div", { class: "av-rel-label", text: edge.label || bi("（尚未补充 AI 语义标注，以下为实测底层调用）", "(Not yet annotated — measured static edges shown below)") }),
         h(doc, "div", {
           style: "font-size:12px;color:var(--text-muted);",
@@ -4937,10 +5863,11 @@ export function mountAtlasViewer(options) {
           type: "button",
           class: "av-btn-violet",
           dataset: { atlasAnnotateOne: "file" },
-          text: bi(`${fileIcon} 补全此文件（含函数层）`, `${fileIcon} Annotate File (+1D)`),
+          text: onAnnotate ? bi("补全此文件", "Annotate this file") : bi(`${fileIcon} 补全此文件（含函数层）`, `${fileIcon} Annotate File (+1D)`),
           onClick: () => {
             const fSyms = (symbolsByPath.get(f.path) || []).slice(0, 30);
             void triggerSingleAnnotate({
+              target: { scope: "node", layer: "2d", targetId: f.path },
               title: bi(`补全文件「${basename(f.path)}」及内部函数`, `Annotate File "${basename(f.path)}" & Symbols`),
               subtitle: bi(`读取 ${f.path} 并一次补全该源码文件与内部关键函数/类注释。`, `Read ${f.path} and annotate this file along with its key functions/classes.`),
               prompt: [
@@ -4990,9 +5917,10 @@ export function mountAtlasViewer(options) {
           type: "button",
           class: "av-btn-violet",
           dataset: { atlasAnnotateOne: "symbol" },
-          text: bi(`${symIcon} 补全此函数注释`, `${symIcon} Annotate Symbol`),
+          text: onAnnotate ? bi("补全此函数注释", "Annotate this symbol") : bi(`${symIcon} 补全此函数注释`, `${symIcon} Annotate Symbol`),
           onClick: () => {
             void triggerSingleAnnotate({
+              target: { scope: "node", layer: "1d", targetId: sym.id },
               title: bi(`补全函数「${sym.qualifiedName || sym.name}」`, `Annotate Symbol "${sym.qualifiedName || sym.name}"`),
               subtitle: bi(`读取 ${sym.path}:${sym.startLine}-${sym.endLine} 并写入该函数的精准注释。`, `Read ${sym.path}:${sym.startLine}-${sym.endLine} and record its summary.`),
               prompt: [
@@ -5031,7 +5959,7 @@ export function mountAtlasViewer(options) {
       mountCodeViewer(codeSec, { path: sym.path, symbolId: sym.id, allowSymbolDiff: sym.change !== "unchanged" });
       if (codeSec.childNodes.length) insBody.append(codeSec);
 
-      const symRisks = (data.risks || []).filter(r => r.symbolId === sym.id);
+      const symRisks = (data.architectureRisks || data.risks || []).filter(r => r.symbolId === sym.id);
       if (symRisks.length) {
         const rSec = h(doc, "div", { class: "av-ins-section" },
           h(doc, "div", { class: "av-ins-sec-title", text: bi(`边界与风险 (${symRisks.length})`, `Boundary & Risks (${symRisks.length})`) }),
@@ -5063,7 +5991,24 @@ export function mountAtlasViewer(options) {
   }
 
   function renderHeader() {
-    if (!payload) return;
+    const repo = repositoryScope();
+    const canBrowse = !!(onSelectScope && payload?.timeline?.repositoryTurns?.length);
+    if (!canBrowse) state.repoOpen = false;
+    repoBtn.textContent = bi("仓库时间轴", "Timeline");
+    repoBtn.style.display = canBrowse ? "" : "none";
+    repoPanel.setAttribute("aria-label", bi("仓库时间轴", "Repository timeline"));
+    repoBack.style.display = repo ? "" : "none";
+    repoBack.textContent = bi("← 原工作区", "← Workspace");
+    scopeWrap.style.display = repo && !payload ? "none" : "";
+    shell.classList.toggle("av-foreign-turn", repo);
+    if (!payload) {
+      titleEl.textContent = bi("Atlas 图谱", "Modot Atlas");
+      flowCountEl.textContent = "";
+      flowCountEl.style.display = "none";
+      scopeDot.className = "av-dot av-dot-local";
+      scopeText.textContent = bi("工作区", "Workspace");
+      return;
+    }
     titleEl.textContent = payload.projectName || bi("Atlas 图谱", "Modot Atlas");
     const impact = ov()?.impact || { scale: "local", changedFileCount: 0 };
     const changed = impact.changedFileCount || 0;
@@ -5085,7 +6030,9 @@ export function mountAtlasViewer(options) {
     modeArchBtn.classList.toggle("is-active", state.mode === "arch");
 
     scopeDot.className = `av-dot av-dot-${impact.scale || "local"}`;
-    scopeText.textContent = scopeDisplayTitle(payload, currentLocale);
+    const stamp = activeStamp();
+    scopeText.textContent = (stamp ? stamp.slice(5, 16) + " · " : "") + scopeDisplayTitle(payload, currentLocale);
+    scopeText.setAttribute("title", stamp ? bi("记录于 ", "Saved ") + stamp : "");
   }
 
   function renderProgressIntoStage() {
@@ -5130,6 +6077,7 @@ export function mountAtlasViewer(options) {
     if (!payload) {
       renderProgressIntoStage();
       inspector.classList.remove("is-open");
+      syncInspectorLayout();
       return;
     }
     if (state.mode === "flow") renderFlowView();
@@ -5138,6 +6086,7 @@ export function mountAtlasViewer(options) {
 
   // ---------------- Event Listeners ----------------
   searchInput.addEventListener("focus", () => {
+    state.repoOpen = false;
     state.searchOpen = true;
     state.scopeOpen = false;
     renderPopovers();
@@ -5161,6 +6110,8 @@ export function mountAtlasViewer(options) {
   const onDocClick = ev => {
     const path = ev.composedPath ? ev.composedPath() : [ev.target];
     let changed = false;
+    if (riskSheet && !path.includes(riskSheet)) hideRisks();
+    if (state.repoOpen && !path.includes(repoPanel)) { state.repoOpen = false; changed = true; }
     if (state.scopeOpen && !path.includes(scopeWrap)) { state.scopeOpen = false; changed = true; }
     if (state.searchOpen && !path.includes(searchWrap)) { state.searchOpen = false; changed = true; }
     if (state.aiMenuOpen && activeAiMenuEl && !path.includes(activeAiMenuEl)) {
@@ -5170,6 +6121,14 @@ export function mountAtlasViewer(options) {
     if (changed) renderPopovers();
   };
   const onKeyDown = ev => {
+    if (ev.key === "Escape" && state.repoOpen) {
+      ev.preventDefault();
+      state.repoOpen = false;
+      renderPopovers();
+      repoBtn.focus?.();
+      return;
+    }
+    if (ev.key === "Escape" && riskSheet) { hideRisks(); return; }
     if (ev.key === "Escape" && modalBackdrop.classList.contains("is-open")) {
       ev.preventDefault();
       closeAnnotateModal();
@@ -5216,7 +6175,7 @@ export function mountAtlasViewer(options) {
   doc.addEventListener("keydown", onKeyDown);
 
   // ---------------- Formal Host Controller API ----------------
-  function setGraph(nextPayload, notice = "") {
+  function setGraph(nextPayload, notice = "", requestedScope = "") {
     if (destroyed) return;
     abortLoads();
     symbolsData = null;
@@ -5230,16 +6189,36 @@ export function mountAtlasViewer(options) {
     fileSymbolsPending.clear();
     serverSearchCache.clear();
     if (searchTimer) { clearTimeout(searchTimer); searchTimer = 0; }
-    state.expandedClasses.clear();
-    state.expanded1DLimits.clear();
-
-    const prevRunId = payload?.runId;
-    const prevScope = payload?.activeScope;
+    const checkout = graph => graph?.worktreePath || graph?.scope?.projectRoot;
+    const isFreshOpen = !payload || payload.runId !== nextPayload?.runId || checkout(payload) !== checkout(nextPayload);
+    const scopeId = graph => graph?.activeScope || graph?.timeline?.activeScope || graph?.overview?.turn?.scopeId;
+    const scopeChanged = scopeId(payload) !== scopeId(nextPayload);
+    const leavingRepositoryTurn = scopeChanged && repositoryScope();
+    if (!nextPayload || isFreshOpen || scopeChanged) {
+      state.repoOpen = false;
+      mapView = newMapView();
+      cameras.clear();
+      activeBoardKey = "";
+      lastInspectorPan = null;
+      state.expandedClasses.clear();
+      state.expanded1DLimits.clear();
+      state.expandedTrays.clear();
+    }
     payload = nextPayload;
+    // A failed read clears the graph, but the host can still be viewing a repository turn.
+    activeScope = payload?.activeScope || payload?.timeline?.activeScope || requestedScope;
     setUpdateNotice(null);
     if (notice) setStatus(notice);
 
     if (!payload) {
+      state.selected = null;
+      state.searchOpen = false;
+      state.scopeOpen = false;
+      state.searchQuery = "";
+      searchInput.value = "";
+      clearNode(inspector);
+      clearNode(searchList);
+      clearNode(scopePopover);
       renderAll();
       return;
     }
@@ -5255,10 +6234,8 @@ export function mountAtlasViewer(options) {
         (payload.overview?.impact?.changedFileCount || 0) > 0
         || (payload.overview?.changeFlows?.length || 0) > 0
       ));
-    const isFreshOpen = prevRunId !== payload.runId;
-    const scopeChanged = prevScope !== payload.activeScope;
 
-    if (isFreshOpen) {
+    if (isFreshOpen || leavingRepositoryTurn || (scopeChanged && hasTurn && payload.overview?.changeMap?.available)) {
       state.mode = hasChanges ? "flow" : "arch";
       state.level = payload.overview?.mode === "2d" ? "2d" : "4d";
       state.moduleId = payload.overview?.mode === "2d" ? (payload.overview?.modules?.[0]?.id || null) : null;
@@ -5271,14 +6248,49 @@ export function mountAtlasViewer(options) {
       state.selectedStepIdx = 0;
       state.selected = null;
       state.tbExpanded.clear();
-      boardCam.key = "";
     } else if (scopeChanged) {
       state.flowModuleFilter = "";
       state.selectedFlowIdx = 0;
       state.selectedStepIdx = 0;
       state.selected = null;
       state.tbExpanded.clear();
-      boardCam.key = "";
+    } else if (state.selected) {
+      if (state.selected.kind === "delta" && !payload.overview?.changeMap?.available) state.selected = null;
+      const selected = state.selected || {};
+      if (selected.kind === "step") {
+        // Static flow IDs reflect display order. Match the target in the new graph instead.
+        const previous = selected.data.step;
+        const matches = [];
+        const flows = visibleFlows(payload.overview);
+        flows.forEach((flow, flowIdx) => {
+          flow.steps.forEach((step, stepIdx) => {
+            if (step.path === previous.path && step.symbolId === previous.symbolId) {
+              matches.push({ flow, flowIdx, stepIdx });
+            }
+          });
+        });
+        const match = matches.length === 1 ? matches[0] : null;
+        // With no unique match, only a single visible step has an unambiguous default.
+        const soleStep = flows.length === 1 && flows[0].steps.length === 1;
+        state.selectedFlowIdx = match?.flowIdx ?? (soleStep ? 0 : null);
+        state.selectedStepIdx = match?.stepIdx ?? 0;
+        state.selected = match ? flowSelection(match.flow, match.stepIdx) : null;
+      } else if (selected.kind === "module") {
+        const module = findModule(selected.id);
+        state.selected = module ? { ...selected, data: module } : null;
+      } else if (selected.kind === "submodule") {
+        const submodule = findSubmodule(selected.id);
+        state.selected = submodule ? { ...selected, data: submodule } : null;
+      } else if (selected.kind === "file") {
+        const file = findFile(selected.id);
+        state.selected = file ? { ...selected, data: file } : null;
+      } else if (selected.kind === "edge") {
+        const { edge, dim } = selected.data;
+        const relation = dim === "4d" ? find4DRelation(edge.from, edge.to)
+          : dim === "3d" ? find3DRelation(edge.from, edge.to)
+          : dim === "2d" ? findFileEdge(edge.from, edge.to) : null;
+        if (relation) selected.data = { ...selected.data, edge: relation };
+      }
     }
 
     renderAll();
@@ -5363,7 +6375,7 @@ export function mountAtlasViewer(options) {
     const next = theme === "light" ? "light" : "dark";
     currentTheme = next;
     shell.dataset.theme = next;
-    if (doc.documentElement?.dataset) doc.documentElement.dataset.atlasTheme = next;
+    if (!root.host && doc.documentElement?.dataset) doc.documentElement.dataset.atlasTheme = next;
     themeBtn.textContent = next === "light" ? "☾" : "☀";
     themeBtn.setAttribute(
       "title",
@@ -5378,7 +6390,7 @@ export function mountAtlasViewer(options) {
     const changed = next !== currentLocale;
     currentLocale = next;
     shell.dataset.locale = next;
-    if (doc.documentElement?.dataset) doc.documentElement.dataset.atlasLocale = next;
+    if (!root.host && doc.documentElement?.dataset) doc.documentElement.dataset.atlasLocale = next;
     syncStaticLocaleText();
     if (changed) {
       closeAnnotateModal();
@@ -5393,7 +6405,7 @@ export function mountAtlasViewer(options) {
 
   function setBusy(busy) {
     refreshBtn.disabled = Boolean(busy);
-    scopeBtn.disabled = Boolean(busy);
+    scopeBtn.disabled = repoBtn.disabled = repoBack.disabled = Boolean(busy);
   }
 
   function setHostCapabilities(caps) {
@@ -5428,9 +6440,10 @@ export function mountAtlasViewer(options) {
   function destroy() {
     destroyed = true;
     abortLoads();
+    if (dragResizeCleanup) { dragResizeCleanup(); dragResizeCleanup = null; }
+    if (bodyResizeObserver) { bodyResizeObserver.disconnect(); bodyResizeObserver = null; }
     if (activeBoardCleanup) { activeBoardCleanup(); activeBoardCleanup = null; }
     if (searchTimer) { clearTimeout(searchTimer); searchTimer = 0; }
-    if (rafId && typeof cancelAnimationFrame === "function") cancelAnimationFrame(rafId);
     doc.removeEventListener("click", onDocClick);
     doc.removeEventListener("keydown", onKeyDown);
     clearNode(root);

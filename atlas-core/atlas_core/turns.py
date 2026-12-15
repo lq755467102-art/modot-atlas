@@ -11,6 +11,7 @@ import re
 from tempfile import NamedTemporaryFile
 from uuid import uuid4
 
+from .annotations import _git_common_dir
 from .boundaries import BoundaryError, is_excluded, is_link, open_source, project_path_parts, project_root
 from .engine import _source_text, cache_directory, normalize_source_bytes, source_digest
 from .git_compare import symbol_unified_diff, unified_source_diff
@@ -37,7 +38,17 @@ def _now_iso():
     return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
-def _atomic_write_bytes(target: Path, payload: bytes):
+def baseline_is_current(baseline: dict | None, latest: dict | None) -> bool:
+    if baseline is None:
+        return False
+    if latest is None:
+        return True
+    if "afterSeq" in baseline:
+        return baseline["afterSeq"] >= latest["seq"]
+    return baseline.get("createdAt", "") >= latest.get("createdAt", "")
+
+
+def _atomic_write_bytes(target: Path, payload: bytes, *, before_replace=None):
     try:
         info = target.lstat()
     except FileNotFoundError:
@@ -51,6 +62,8 @@ def _atomic_write_bytes(target: Path, payload: bytes):
         with NamedTemporaryFile(mode="wb", dir=target.parent, delete=False) as handle:
             temporary = Path(handle.name)
             handle.write(payload)
+        if before_replace is not None:
+            before_replace()
         temporary.replace(target)
     finally:
         if temporary is not None:
@@ -76,12 +89,137 @@ def _snapshot_sources_from_disk(
     return sources
 
 
+def merge_turn_bundle(scope_id: str, turns: list[dict], *, topic_title: str = "") -> dict:
+    """Combine one or more recorded turns into a unified turn_bundle for build_graph()."""
+    if len(turns) == 1:
+        t = turns[0]
+        return {
+            "scopeId": scope_id,
+            "title": t["title"],
+            "topicTitle": topic_title or t["title"],
+            "kind": t["kind"],
+            "summary": t.get("summary", ""),
+            "beforeAfter": t.get("beforeAfter"),
+            "turnCount": 1,
+            "createdAt": t.get("createdAt"),
+            "headFiles": t.get("headFiles") or {},
+            "flows": t.get("flows") or [],
+            "risks": t.get("risks") or [],
+        }
+    latest = turns[-1]
+    flows = []
+    risks = []
+    seen_flow_ids = set()
+    for t in turns:
+        for flow in t.get("flows") or ():
+            fid = f"{t['id']}:{flow['id']}"
+            if fid not in seen_flow_ids:
+                seen_flow_ids.add(fid)
+                flows.append({**flow, "id": fid})
+        for risk in t.get("risks") or ():
+            risks.append(risk)
+    first_ba = next((t["beforeAfter"] for t in turns if t.get("beforeAfter")), None)
+    last_ba = next((t["beforeAfter"] for t in reversed(turns) if t.get("beforeAfter")), None)
+    merged_ba = (
+        {"before": first_ba["before"], "after": last_ba["after"]}
+        if first_ba and last_ba
+        else (last_ba or first_ba)
+    )
+    return {
+        "scopeId": scope_id,
+        "title": topic_title or latest["title"],
+        "topicTitle": topic_title or latest["title"],
+        "kind": latest["kind"],
+        "summary": "；".join(t["title"] for t in turns[-4:]),
+        "beforeAfter": merged_ba,
+        "turnCount": len(turns),
+        "firstAt": turns[0].get("createdAt"),
+        "latestAt": latest.get("createdAt"),
+        "headFiles": latest.get("headFiles") or {},
+        "flows": flows[-6:],
+        "risks": risks[-12:],
+    }
+
+
+def same_repository(root, other) -> bool:
+    """Match Git checkouts by their common directory, not their name or remote."""
+    common = _git_common_dir(Path(root))
+    return common is not None and common == _git_common_dir(Path(other))
+
+
+def _other_ledgers(current, sources):
+    # The host supplies only checkouts it can currently open. A Modot checkout
+    # can have several conversation ledgers, so a path alone is not a key.
+    common = _git_common_dir(current.root)
+    if common is None:
+        return
+    seen = {current.ledger_path}
+    for key, ledger, label in sources:
+        if ledger.ledger_path in seen or _git_common_dir(ledger.root) != common:
+            continue
+        seen.add(ledger.ledger_path)
+        token = sha256((str(key) + "\0" + str(ledger.root)).encode("utf-8")).hexdigest()
+        yield token, key, ledger, label
+
+
+def repository_turns(current, sources, *, timeline=None) -> list[dict]:
+    """Merge saved turn metadata only. Load the chosen snapshot on selection."""
+    siblings = list(_other_ledgers(current, sources))
+    # Worktrees are often named .../A/my-agent and .../B/my-agent. Show only
+    # enough parent directories to distinguish them, independent of turn IDs.
+    roots = {current.root, *(ledger.root for _, _, ledger, _ in siblings)}
+    checkouts = {}
+    for root in roots:
+        for depth in range(1, len(root.parts) + 1):
+            suffix = Path(*root.parts[-depth:])
+            if all(p == root or Path(*p.parts[-depth:]) != suffix for p in roots):
+                break
+        checkouts[root] = suffix.as_posix()
+
+    rows = []
+
+    def add(ledger, label, prefix, entries):
+        for entry in entries:
+            rows.append({
+                "scopeId": prefix + entry["id"], "current": ledger is current,
+                "checkout": checkouts[ledger.root], "label": label or "",
+                "id": entry["id"], "seq": entry["seq"], "createdAt": entry["createdAt"],
+                "title": entry["title"], "kind": entry["kind"],
+                "changedCount": entry.get("changedCount", len(entry.get("changedPaths", ()))),
+            })
+
+    if timeline is None:
+        timeline = current.timeline_summary()
+    add(current, "", "turn:", (
+        turn for batch in timeline["batches"] for turn in batch["turns"]
+    ))
+    for token, _, ledger, label in siblings:
+        add(ledger, label, "repo:" + token + ":", ledger.load()["turns"])
+    # TurnLedger records UTC to the second. IDs/sequence numbers are local
+    # to one ledger; use them only as a stable tie breaker.
+    rows.sort(key=lambda row: (row["createdAt"], row["current"], row["seq"], row["scopeId"]), reverse=True)
+    return rows
+
+
+def resolve_repository_turn(current, sources, scope_id):
+    """Re-resolve against today's bindings. An old menu entry grants no access."""
+    kind, _, key_and_id = scope_id.partition(":")
+    token, _, turn_id = key_and_id.partition(":")
+    if kind != "repo" or not turn_id:
+        return None
+    for candidate, key, ledger, _ in _other_ledgers(current, sources):
+        if candidate == token:
+            return (key, ledger, turn_id) if ledger.get_turn(turn_id) else None
+    return None
+
+
 class TurnLedger:
     """Persist per-turn Agent checkpoints, topic batches, flows, and risk checkpoints."""
 
-    def __init__(self, root, cache_root):
+    def __init__(self, root, cache_root, *, path_for_io=None):
         self.root = project_root(root)
-        self.dir = cache_directory(self.root, cache_root) / "turns"
+        directory = cache_directory(self.root, cache_root) / "turns"
+        self.dir = path_for_io(directory) if path_for_io is not None else directory
         self.blobs_dir = self.dir / "blobs"
         self.ledger_path = self.dir / "ledger.json"
 
@@ -103,9 +241,9 @@ class TurnLedger:
         baseline = raw.get("baseline") if isinstance(raw.get("baseline"), dict) else None
         return {"version": _LEDGER_VERSION, "topics": topics, "turns": turns, "baseline": baseline}
 
-    def _save(self, data: dict):
+    def _save(self, data: dict, *, before_replace=None):
         payload = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        _atomic_write_bytes(self.ledger_path, payload)
+        _atomic_write_bytes(self.ledger_path, payload, before_replace=before_replace)
 
     def store_blob(self, raw: bytes) -> str:
         raw = normalize_source_bytes(raw)
@@ -243,6 +381,7 @@ class TurnLedger:
         base_blobs: dict[str, bytes] | None = None,
         head_blobs: dict[str, bytes] | None = None,
         max_file_bytes: int = 4 * 1024 * 1024,
+        before_replace=None,
     ) -> dict:
         if kind not in _TURN_KINDS:
             raise ValueError("kind must be 'behavior', 'fix', or 'architecture'.")
@@ -320,7 +459,7 @@ class TurnLedger:
             topics = {tid: t for tid, t in topics.items() if tid in used_topics}
         data["topics"] = topics
         data["turns"] = turns
-        self._save(data)
+        self._save(data, before_replace=before_replace)
         return turn
 
     def get_baseline(self) -> dict | None:
@@ -333,6 +472,7 @@ class TurnLedger:
         title: str = "已封存干净基线",
         head_blobs: dict[str, bytes] | None = None,
         max_file_bytes: int = 4 * 1024 * 1024,
+        before_replace=None,
     ) -> dict:
         clean_title = _clean_text(title or "已封存干净基线", 120, "title")
         head_raw = head_blobs if head_blobs is not None else _snapshot_sources_from_disk(
@@ -345,11 +485,12 @@ class TurnLedger:
             "id": f"base-{uuid4().hex[:8]}",
             "title": clean_title,
             "createdAt": _now_iso(),
+            "afterSeq": data["turns"][-1]["seq"] if data["turns"] else 0,
             "revision": head_snapshot.revision,
             "files": dict(head_snapshot.files),
         }
         data["baseline"] = baseline
-        self._save(data)
+        self._save(data, before_replace=before_replace)
         return baseline
 
     def latest_turn(self) -> dict | None:
@@ -387,9 +528,7 @@ class TurnLedger:
         turns = data["turns"]
         baseline = data.get("baseline")
         latest = turns[-1] if turns else None
-        baseline_active = bool(
-            baseline is not None and (latest is None or baseline.get("createdAt", "") >= latest.get("createdAt", ""))
-        )
+        baseline_active = baseline_is_current(baseline, latest)
         has_since_baseline = bool(baseline is not None and current_revision and baseline.get("revision") != current_revision)
         has_unrecorded = bool(
             (baseline_active and has_since_baseline)
@@ -415,6 +554,7 @@ class TurnLedger:
                 "title": meta["title"],
                 "turnCount": len(group),
                 "latestSeq": group[-1]["seq"],
+                "firstAt": group[0]["createdAt"],
                 "latestAt": group[-1]["createdAt"],
                 "latestKind": group[-1]["kind"],
                 "scale": worst,

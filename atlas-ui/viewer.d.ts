@@ -169,6 +169,9 @@ export interface AtlasRisk {
 }
 
 export interface AtlasTurnMeta {
+  createdAt?: string | null;
+  firstAt?: string | null;
+  latestAt?: string | null;
   scopeId?: string;
   title: string;
   topicTitle?: string;
@@ -187,7 +190,22 @@ export interface AtlasAnnotationCoverage {
   unannotatedRelations: string[];
 }
 
+export interface AtlasChangeMap {
+  available: boolean;
+  nodes: Array<Pick<AtlasSymbolNode, "id" | "path" | "name" | "kind" | "startLine" | "endLine" | "change"> & {
+    qualifiedName: string; moduleId: string; submoduleId?: string | null;
+  }>;
+  edges: Array<{
+    source: string; target: string; sourcePath: string; targetPath: string;
+    kind: string; line: number; count: number; change: "added" | "removed";
+  }>;
+  removedFiles: Array<{ path: string; moduleId: string; submoduleId?: string | null; change: "removed" }>;
+  risks: AtlasRisk[];
+}
+
 export interface AtlasOverview {
+  changeMap?: AtlasChangeMap;
+  architectureRisks?: AtlasRisk[];
   mode: "4d" | "3d" | "2d";
   summary: string;
   impact: AtlasImpact;
@@ -274,6 +292,7 @@ export interface AtlasTimelineTurn {
 }
 
 export interface AtlasTimelineBatch {
+  firstAt?: string;
   id: string;
   title: string;
   turnCount: number;
@@ -303,6 +322,10 @@ export interface AtlasTimeline {
   baseline?: AtlasTimelineBaseline | null;
   hasSinceBaseline?: boolean;
   batches: AtlasTimelineBatch[];
+  repositoryTurns?: Array<Pick<AtlasTimelineTurn, "id" | "title" | "createdAt" | "kind" | "changedCount" | "seq"> & {
+    scopeId: string; current: boolean; checkout: string; label: string;
+  }>;
+  retainedScopes?: Array<{ id: string; label: string; runId?: string }>;
 }
 
 export interface AtlasProgress {
@@ -329,23 +352,44 @@ export interface AtlasGraphPayload {
   symbols?: AtlasSymbolsPayload | null;
 }
 
+export interface AtlasViewerSource {
+  path: string;
+  startLine: number;
+  endLine: number;
+  text: string;
+  historical?: boolean;
+  sha256?: string;
+}
+
+export type AtlasAnnotationLayer = "4d" | "3d" | "2d" | "1d";
+export type AtlasAnnotationTarget =
+  | { scope: "all" }
+  | { scope: "layer"; layer: AtlasAnnotationLayer }
+  | { scope: "node"; layer: AtlasAnnotationLayer; targetId: string };
+
 export type AtlasLocale = "zh" | "en";
 
 export interface AtlasViewerOptions {
   root: HTMLElement | ShadowRoot;
   css?: string;
-  locale?: AtlasLocale;
+  theme?: "dark" | "light";
+  locale?: AtlasLocale | string;
   loadSymbols?: (signal: AbortSignal) => Promise<AtlasSymbolsPayload>;
   loadFileSymbols?: (path: string, signal: AbortSignal) => Promise<AtlasSymbolsPayload & { path?: string; peerNodes?: AtlasSymbolNode[] }>;
   searchGraph?: (query: string, filter: "all" | "changed" | "orphan", signal: AbortSignal) => Promise<{ results: Array<{ kind: string; tag: string; id: string; name: string; sub?: string; path?: string; moduleId?: string; submoduleId?: string }>; totalMatched: number }>;
-  loadSource?: (symbolId: string, signal: AbortSignal) => Promise<{ path: string; startLine: number; endLine: number; text: string }>;
+  loadSource?: (symbolId: string, signal: AbortSignal) => Promise<AtlasViewerSource>;
+  onOpenExternalSource?: (symbolId: string, source: AtlasViewerSource, signal: AbortSignal) => Promise<void>;
   loadDiff?: (path: string, signal: AbortSignal) => Promise<{ path: string; text: string }>;
   loadSymbolDiff?: (symbolId: string, signal: AbortSignal) => Promise<{ path: string; text: string }>;
   onSelectScope?: (scope: string) => void | Promise<void>;
+  onSelectFile?: (path: string) => void;
   onPinBaseline?: (title?: string) => void | Promise<void>;
   onRefresh?: () => void | Promise<void>;
+  onAnnotate?: (target: AtlasAnnotationTarget) => Promise<{ ok: boolean; error?: string }>;
   onDispatchAgent?: (prompt: string, opts?: { target?: "current" | "new" }) => Promise<{ ok: boolean; unsupported?: boolean; conversationId?: string; error?: string }>;
   onLocaleChange?: (locale: AtlasLocale) => void;
+  hideBrand?: boolean;
+  onLayoutChange?: (layout: { inspectorOpen: boolean; dock: "right" | "bottom" | "float"; width: number; height: number }) => void;
 }
 
 export interface AtlasUpdateNotice {
@@ -355,7 +399,7 @@ export interface AtlasUpdateNotice {
 }
 
 export interface AtlasViewerController {
-  setGraph(payload: AtlasGraphPayload, notice?: string): void;
+  setGraph(payload: AtlasGraphPayload | null, notice?: string, requestedScope?: string): void;
   setSubBar(node: HTMLElement | null): void;
   setStatus(text: string, tone?: "info" | "warn" | "error"): void;
   setProgress?(progress: AtlasProgress | null): void;

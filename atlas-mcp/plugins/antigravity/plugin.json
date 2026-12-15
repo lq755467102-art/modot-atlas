@@ -2,8 +2,10 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "modot-atlas-graph",
   "displayName": "Modot Atlas",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Local-first interactive 4D->1D code architecture graph and Vibe Coding change-flow reviewer (ZH/EN).",
-  "author": { "name": "Modot contributors" },
+  "author": {
+    "name": "Modot contributors"
+  },
   "license": "MIT"
 }
